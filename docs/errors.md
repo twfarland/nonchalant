@@ -183,9 +183,14 @@ can go wrong:
   message is committed as a dead letter: the state rolls back to what it was
   before the message, the cursor steps past it, `onPoison(key, dead)` is
   called with the message and the last error, and the crash still happens, so
-  the next activation starts on the following message. Without `maxAttempts`
+  the next activation starts on the following message. A dead-lettered call's
+  caller rejects with the handler's error, even if the handler replied before
+  it threw: nothing recorded that answer. Without `maxAttempts`
   a poison message is redelivered on every activation. `memoryStore().dead(key)` lists a
   key's dead letters.
+- **A call `latest()` passed over.** Skipping queued messages acknowledges
+  them, so the caller of a skipped call rejects with
+  `nonchalant/durable: call dropped — latest() passed over it` once the commit lands; a retry under the same id is handled.
 - **Two activations of one key.** Each `load` raises the key's epoch, and every
   write carries the epoch its activation loaded. A write from an older
   activation rejects with `Fenced` and changes nothing; the durable process

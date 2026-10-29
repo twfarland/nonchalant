@@ -1,7 +1,9 @@
-// The HTTP face: GET /schema, 404 for everything else, and the upgrade gate
-// (path, then origin, then authorization) a WebSocket must pass.
+// The HTTP face: GET /schema, everything else to the app's own handlers (a 404
+// on a server the host made), and the upgrade gate (path, then origin, then
+// authorization) a WebSocket must pass.
 
 import type { IncomingMessage, RequestListener } from 'node:http'
+import type { AddressInfo } from 'node:net'
 import type { Duplex } from 'node:stream'
 import { PROTOCOL } from '@nonchalant/wire'
 import type { OriginPolicy } from './types.ts'
@@ -28,14 +30,37 @@ export const rejectUpgrade = (socket: Duplex, status: UpgradeStatus): void => {
   socket.destroy()
 }
 
-/** An array policy is an exact allowlist, so a client that sends no Origin fails it. */
+/** The ws:// URL for a bound address; an IPv6 literal needs brackets to sit before a port. */
+export const wsUrl = (address: AddressInfo, path: string): string =>
+  `ws://${address.address.includes(':') ? `[${address.address}]` : address.address}:${address.port}${path}`
+
+/**
+ * An origin served from this machine: a loopback host on any port. A
+ * DNS-rebinding page keeps its own hostname as its origin, so it never
+ * passes this even when its name resolves to 127.0.0.1.
+ */
+export const loopbackOrigin = (origin: string): boolean => {
+  try {
+    const { protocol, hostname } = new URL(origin)
+    return (protocol === 'http:' || protocol === 'https:') &&
+      (hostname === 'localhost' || hostname === '[::1]' || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(hostname))
+  } catch {
+    return false
+  }
+}
+
+/**
+ * An array policy is an exact allowlist, so a client that sends no Origin
+ * fails it. With no policy, a browser page may connect only from a loopback
+ * origin; a client that sends no Origin (not a browser) is let through.
+ */
 export const originAllowed = async (
   policy: readonly string[] | OriginPolicy | undefined,
   origin: string | undefined,
   request: IncomingMessage,
 ): Promise<boolean> =>
   policy === undefined
-    ? true
+    ? origin === undefined || loopbackOrigin(origin)
     : typeof policy === 'function'
       ? await policy(origin, request)
       : origin !== undefined && policy.includes(origin)
@@ -54,24 +79,29 @@ export async function screenUpgrade(
   return undefined
 }
 
-/** GET /schema serves the name whitelist; anything else is a 404, and a throwing authorize a 500. */
+export const notFound: RequestListener = (_req, res) => {
+  res.statusCode = 404
+  res.end()
+}
+
+/** GET /schema serves the name whitelist and a throwing authorize is a 500; any other request goes to `otherwise`. */
 export const schemaRoute = (
   names: readonly string[],
   authorize: (request: IncomingMessage) => Promise<boolean>,
+  otherwise: RequestListener = notFound,
 ): RequestListener => (req, res) => {
+  if (req.method !== 'GET' || pathnameOf(req) !== '/schema') {
+    otherwise(req, res)
+    return
+  }
   void (async () => {
-    if (req.method === 'GET' && pathnameOf(req) === '/schema') {
-      if (!await authorize(req)) {
-        res.statusCode = 401
-        res.end()
-        return
-      }
-      res.setHeader('content-type', 'application/json')
-      res.end(JSON.stringify({ protocol: PROTOCOL, names }))
+    if (!await authorize(req)) {
+      res.statusCode = 401
+      res.end()
       return
     }
-    res.statusCode = 404
-    res.end()
+    res.setHeader('content-type', 'application/json')
+    res.end(JSON.stringify({ protocol: PROTOCOL, names }))
   })().catch(() => {
     res.statusCode = 500
     res.end()

@@ -312,6 +312,22 @@ describe('the job over the wire', () => {
     r[Symbol.dispose]()
   })
 
+  it('a message sent before a partition never crosses, even when the cable is back within the same tick', async () => {
+    const clock = manualClock()
+    const r = rig(clock)
+    await until(() => r.job()?.status === 'idle', 'the first snapshot')
+    r.job.cast({ type: 'start' }) // in flight on the cable …
+    r.unplug() // … which is pulled out
+    r.plug() // and pushed back in before it lands
+    await until(() => !r.job.stale, 'the reconnect')
+    await new Promise((resolve) => setTimeout(resolve, 20))
+
+    expect(r.tape().filter((line) => line.text.startsWith('cast'))).toStrictEqual([])
+    expect(r.job()?.status).toBe('idle')
+    expect(clock.waiting()).toBe(0)
+    r[Symbol.dispose]()
+  })
+
   it('logs each message as a readable line, decoded with the wire codec', () => {
     expect(readable('up', JSON.stringify({ op: 'cast', ref: 'a:1', msg: { type: 'cancel' } }))).toBe('cast {"type":"cancel"}')
     expect(readable('down', JSON.stringify({ op: 'yield', ref: 'a:1', patch: [['set', '/at', 3]] }))).toBe('yield [["set","/at",3]]')

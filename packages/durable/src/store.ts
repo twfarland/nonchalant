@@ -1,5 +1,5 @@
 // The port. `durable()` and `scheduler()` know nothing about storage beyond
-// these eight methods, and storage knows nothing about processes — an adapter is a plain
+// these eight methods (nine for a TransactionalStore, at the bottom), and storage knows nothing about processes — an adapter is a plain
 // object, written wherever the storage lives (this repo ships the in-memory
 // one; a Postgres or SQLite adapter belongs in whatever repo owns that
 // dependency).
@@ -115,4 +115,22 @@ export interface Store {
    * and if nothing commits it in the meantime it comes due again.
    */
   due(now: number, until: number, limit: number): Promise<string[]>
+}
+
+/**
+ * A store that can run a step against its own database: the step's writes
+ * and its record commit in one transaction, so a step that writes locally
+ * runs exactly once (`Durable.local`). `Tx` is what `fn` writes through — the
+ * connection, or a transaction handle.
+ */
+export interface TransactionalStore<Tx> extends Store {
+  /**
+   * In one transaction: refuse with `Fenced` under a stale epoch, without
+   * calling `fn`; if step `index` of message `seq` is already recorded,
+   * return its result without calling `fn`; otherwise call `fn` once and
+   * record its result. If `fn` throws, or its result cannot be recorded,
+   * nothing `fn` wrote lands and the step is not recorded; a throw from `fn`
+   * rejects with that same error.
+   */
+  stepTx(key: string, epoch: number, seq: number, index: number, name: string, fn: (tx: Tx) => Json): Promise<Json>
 }

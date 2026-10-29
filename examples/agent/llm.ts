@@ -1,6 +1,7 @@
-// The model, stubbed: deterministic, slow on purpose, and cancellable. Swapping
-// in a real client means rewriting this file and nothing above it — the agent
-// takes a Model as an argument and never learns which one it got.
+// The model, stubbed: deterministic, slow on purpose, and cancellable. A real
+// client is another Model passed in its place (claude.ts and openai.ts are
+// two), and nothing above it changes: the agent takes a Model as an argument
+// and never learns which one it got.
 
 export interface ToolSpec {
   name: string

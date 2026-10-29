@@ -143,6 +143,12 @@ mailbox with acknowledgement behavior without changing the process code.
   same on every replay of that step. Hand it to the outside world, as
   `payments.charge(…, { key })` does above, and the at-least-once execution
   becomes exactly-once at the provider.
+- **A message an earlier activation started is finished, not skipped.** A
+  process reading `self.latest()` passes over queued messages, but after a
+  restart it takes the oldest message that already has a step or a failed
+  attempt on record, ahead of anything newer. A half-done message's recorded
+  steps never stand with the rest of it unrun (`findings.test.ts`,
+  "startedNeverSkipped").
 - **The step sequence within one message must be stable.** On replay the
   wrapper checks the name recorded at each index and throws, naming both, if it
   drifted, rather than pairing the wrong result with the wrong effect.
@@ -152,6 +158,9 @@ mailbox with acknowledgement behavior without changing the process code.
   journaled. See [Durable calls](#durable-calls).
 - **A refused write crashes the process.** Handling a message that could not be
   recorded cannot be recovered safely, so the process fails immediately.
+  Casts it took and could not journal, the refused one included, go back to
+  its mailbox in order, so a restarted instance handles them; its unanswered
+  calls reject with the crash (`findings.test.ts`, "no lost casts").
 
 ### Poison messages
 
@@ -227,9 +236,15 @@ claims the key by raising its **epoch**, and every write after it — `append`,
 `putStep`, `commit` — is conditional on that epoch. A write from an activation
 that has since been superseded changes nothing and rejects with `Fenced`; the
 wrapper then stops that activation (it ends, it does not crash, so no supervisor
-restarts it into a fight). Two hosts that both think they own a key therefore
-cannot interleave one log or overwrite each other's snapshot: the later claim
-wins (`guarantees.test.ts`, "two activations of one key").
+restarts it into a fight). That holds when the refusal meets a handler that
+then throws, too: the attempt it would have recorded belongs to the later
+activation (`findings.test.ts`, "fencedEnds"). Two hosts that both think they
+own a key therefore cannot interleave one log or overwrite each other's
+snapshot: the later claim wins (`guarantees.test.ts`, "two activations of one
+key"). Fencing acts at writes, so a superseded activation can still run the one
+effect it was about to run before its write is refused; that effect then runs
+again in the later activation under the same idempotency key, the usual
+at-least-once rule.
 
 How that maps to real storage:
 
@@ -346,7 +361,7 @@ const receipt = await d.call('reserve', (callId) =>
   vault.call({ type: 'reserve', amount: 100, callId }))
 ```
 
-This provides four behaviors:
+This provides these behaviors:
 
 - **A repeated call reuses completed work.** The callee replies from its record.
 - **Two callers with one ID wait for one response.** The second attaches instead of
@@ -359,6 +374,16 @@ This provides four behaviors:
   without its answer, and nobody is told something a crash could take back. If
   the callee dies first, the caller's call rejects, the message is replayed
   from its journal, and the retry gets the answer the replay committed.
+- **A reply counts once.** The first `reply` in a message is the answer, as
+  with an ordinary call; a second is ignored, so the caller and the record
+  never disagree.
+- **A dead-lettered call is not answered.** Nothing is recorded for it, so its
+  caller's call rejects with the error even if the handler replied before it
+  threw, and a retry under the same id is journaled and handled afresh.
+- **A call `self.latest()` passes over is dropped.** Its caller's call rejects
+  with `call dropped` once the commit that skipped it lands, as core's mailbox
+  rejects a call it lets go of; a retry under the same id is handled afresh.
+  (`findings.test.ts` covers these three.)
 
 Over the wire these hold per principal: the host namespaces every client's
 `callId` by the connection's principal. A `scope` that names a stable principal
@@ -374,10 +399,140 @@ A `call` from outside a durable process supplies its own id; that id is the
 idempotency key of the whole operation, so it should come from the thing being
 done (an order number, a request id), not from a random.
 
+### Writes to the store's own database: `local`
+
+The idempotency key makes a step exactly-once at a provider that honours it.
+A write to the database the store itself lives in has no such provider. If
+the host dies after `fn` wrote but before the step was recorded, the replay
+writes again. The model finds two ways for that to happen, and
+`findings.test.ts` ("localExactlyOnce") reproduces both against the code:
+
+- **A crash between the write and its record.** The message is redelivered
+  and the step has no record, so `fn` runs again.
+- **A superseded activation.** Host A takes the message and is about to run
+  the step. Host B claims the key and replays the message, so its step writes.
+  Then A, not yet refused because fencing acts at writes, writes too. This is
+  the shortest trace the model has: five steps.
+
+When the store can run a step inside its own transaction, `d.local` closes
+both. `fn` runs inside the transaction that compares the epoch and records
+the result, so the write and the record land together or not at all, and a
+stale epoch is refused before `fn` runs:
+
+<!-- ts-prelude
+import type { Cast } from '@nonchalant/core'
+import type { DatabaseSync } from 'node:sqlite'
+import type { DurableTxProc } from '@nonchalant/durable'
+-->
+```ts
+type Item = { id: string; status: 'pending' | 'approved' }
+type ItemMsg = Cast<{ type: 'approve' }>
+
+const item: DurableTxProc<Item, ItemMsg, { id: string }, DatabaseSync> = async function* (self, { id }, d) {
+  let s: Item = d.restored ?? { id, status: 'pending' }
+  yield s
+  for await (const msg of self) {
+    switch (msg.type) {
+      case 'approve': {
+        if (s.status !== 'pending') continue
+        await d.local('approve', (db) => {
+          db.prepare('UPDATE items SET status = ? WHERE id = ? AND status = ?').run('approved', id, 'pending')
+          return null
+        })
+        s = { ...s, status: 'approved' }
+        break
+      }
+    }
+    yield s
+  }
+}
+```
+
+`d.local` exists only on a `DurableTxProc<T, In, Args, Tx>`. Its store must be
+a `TransactionalStore<Tx>`, and `Tx` is what `fn` writes through: here the
+`DatabaseSync` connection of [`examples/durable-sqlite`](../examples/durable-sqlite).
+The type system rejects a body that uses `local` over `memoryStore()`. The
+transactional reference store is `memoryTxStore()`, whose `Tx` is a small
+table API.
+
+Choosing between them:
+
+- **`step`, for anything outside the store's database.** A charge, an HTTP
+  call, a message to a model. It may run twice, so hand its idempotency key to
+  the other side.
+- **`local`, for writes to the store's own database.** It runs once,
+  synchronously: `fn` returns a value, not a promise, because a transaction
+  must not span an await. A promise returned from `fn` is refused. A throw
+  from `fn` rolls back its writes and counts as the message's failed attempt,
+  as any handler throw does.
+- **Never both in one.** Nothing inside `fn` may leave the database. A call,
+  cast, or fetch made from `fn` runs before the transaction commits. It can
+  report a write that then rolls back, and on a crash it is made again with no
+  record of the first.
+
+Without a transactional store, local writes need hand-made replay safety
+([Replay-safe local writes](recipes.md#replay-safe-local-writes)).
+
+**Telling another process about the write.** This is the outbox problem:
+the message must go out only if the write committed, and must reach the
+receiver once. A durable process does not need an outbox table for it. The
+message journal already does that job: a message whose handler has not
+finished is redelivered, and the remaining code runs again. So send with
+`d.call` after `d.local` returns:
+
+<!-- ts-prelude
+import type { Call } from '@nonchalant/core'
+import type { Process } from '@nonchalant/core'
+import type { DatabaseSync } from 'node:sqlite'
+import type { DurableTx } from '@nonchalant/durable'
+declare const d: DurableTx<{ approved: boolean }, DatabaseSync>
+declare const id: string
+declare const audit: Process<string[], Call<{ type: 'approved'; id: string; callId: string }, number>>
+-->
+```ts
+await d.local('approve', (db) => {
+  db.prepare('UPDATE items SET status = ? WHERE id = ?').run('approved', id)
+  return null
+})
+await d.call('tell audit', (callId) => audit.call({ type: 'approved', id, callId }))
+```
+
+What it guarantees, when the receiver is a durable process:
+
+- **Delivered only after commit.** The call starts after `d.local` returned,
+  which is after its transaction committed.
+- **Delivered at least once.** Until the call's answer is recorded, every
+  redelivery of the sender's message makes the call again. A crash between
+  the commit and the call is one of those redeliveries.
+- **Handled once.** Every resend carries the same `callId`, `key#seq#index`.
+  The receiver attaches a resend to the copy in flight, or answers it from
+  its record, so it journals the call once. Each receiving activation sees it
+  at most once, and it is handled once in total for as long as the receiver
+  retains answers ([Durable calls](#durable-calls)).
+- **The limit: a dead letter.** If the sender's message is dead-lettered
+  after the write committed and before the call was answered, the call is
+  never made. The dead letter keeps the message and its error, so
+  `onPoison` is where to resend or alert. Keep code between the two steps
+  small.
+
+A cast instead of a call has no id for the receiver to deduplicate by, so a
+replay delivers it again. Give casts that follow a write an id the receiver
+checks, or use a call.
+
+`packages/durable/spec/durable_tx.qnt` checks all of this. The model shows the
+plain-step double write, and the duplicate from a cast. It shows that a send
+from inside `fn` reaches the receiver before the commit. Against `d.local`
+followed by a call, it checks "every write once, together with its record",
+"notified after commit", "notified once", and every M1 invariant.
+`test/model.test.ts` replays its traces through the real wrapper, and
+`crash-points.test.ts` kills a host before and after every write of a
+`local`-then-`call` scenario.
+
 ### The store is a port
 
 Eight methods, in [`store.ts`](../packages/durable/src/store.ts): `load`,
-`append`, `pending`, `putStep`, `steps`, `commit`, `result`, `due`. The wrapper
+`append`, `pending`, `putStep`, `steps`, `commit`, `result`, `due`. A
+`TransactionalStore` adds a ninth, `stepTx`, for `local`. The wrapper
 and the scheduler know nothing about storage beyond them. An adapter is a plain
 object with no required base class or registration step.
 
@@ -426,12 +581,55 @@ SQLite adapter built on Node's own `node:sqlite`, using the `BEGIN IMMEDIATE`
 mapping described above. The same example also crashes a process partway
 through a message on a file and resumes it from the reopened file.
 
+A `TransactionalStore` also runs `transactionalConformance`, with a harness
+that writes and reads one row through its database:
+
+<!-- ts-prelude
+import type { MemoryTx, MemoryTxStore } from '@nonchalant/durable'
+declare function myTxStore(now: () => number): MemoryTxStore
+-->
+```ts
+import { describe, it, expect } from 'vitest'
+import { transactionalConformance } from '@nonchalant/durable/conformance'
+
+transactionalConformance((now) => {
+  const store = myTxStore(now)
+  return {
+    store,
+    put: (tx: MemoryTx, id: string, value: number) => tx.set('rows', id, value),
+    get: (id: string) => store.table('rows').get(id) as number | undefined,
+  }
+}, { describe, it, expect })
+```
+
+It has one test for each point a host can die at inside a local step:
+before its transaction, inside `fn` when it throws, at commit (a result the
+store cannot record), and after commit before the result returns. Each test
+checks that `fn`'s rows and the step record land together or not at all. It
+also checks that a stale epoch is refused before `fn` runs, and that two
+overlapping calls for one step run `fn` once. Three broken adapters each fail
+exactly the test aimed at them: one lands rows before it knows the record can
+be written, one compares the epoch after `fn`, and one reads the record outside
+its transaction. `memoryTxStore` and the SQLite adapter pass it. The SQLite
+example also runs several OS processes on one file, SIGKILLs them at random,
+and rebuilds the history from the tables. It checks that no message was
+committed twice, no local write happened twice, and no answer changed
+(`multiprocess.test.ts`).
+
 Crash consistency is a property test, not a claim:
 `packages/durable/test/durable.test.ts` runs generated crash schedules against
 generated workloads and asserts the workflow lands exactly where the
 uninterrupted run landed, and `packages/durable/test/calls.test.ts` does the
 same for calls on a store slow enough that every write is overtaken, asserting
 that each call is answered one way and moves the state once.
+`packages/durable/test/crash-points.test.ts` makes the kill-at-a-point tests
+exhaustive: for each scenario (steps with a sleep, calls, a poison message, the
+`examples/job` import) it kills the host before and after every write a clean
+run makes, and checks the journal's invariants on every run. The journal is
+also a formal model, [`packages/durable/spec/durable.qnt`](../packages/durable/spec),
+whose simulator and Apalache runs check those invariants, and whose traces
+`packages/durable/test/model.test.ts` replays through the real wrapper, step by
+step.
 
 ## Agents
 
@@ -495,6 +693,12 @@ beyond `restart` and `maxAttempts`, or an execution console; its scheduler
 wakes journaled deadlines and nothing else. Model SDK objects must be mapped to plain
 data before they can be state. Long CPU work belongs on another thread
 (`examples/worker`).
+
+`examples/agent` includes two real model adapters on plain `fetch`:
+`claude.ts` (the Messages API) and `openai.ts` (OpenAI-compatible chat
+completions, which covers local model servers too). They use native tool
+calling for `plan`, stream `say`, and cancel the stream when `self.signal`
+aborts; `adapters.test.ts` tests them against fixtures, with no network.
 
 ## Brokers and work queues
 

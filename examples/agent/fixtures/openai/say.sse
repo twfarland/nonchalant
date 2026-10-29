@@ -1,0 +1,12 @@
+data: {"id":"chatcmpl-HandWrittenSay","object":"chat.completion.chunk","created":1793232002,"model":"llama3.2","choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-HandWrittenSay","object":"chat.completion.chunk","created":1793232002,"model":"llama3.2","choices":[{"index":0,"delta":{"content":"Yields are"},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-HandWrittenSay","object":"chat.completion.chunk","created":1793232002,"model":"llama3.2","choices":[{"index":0,"delta":{"content":" diffed and sent as pat"},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-HandWrittenSay","object":"chat.completion.chunk","created":1793232002,"model":"llama3.2","choices":[{"index":0,"delta":{"content":"ches."},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-HandWrittenSay","object":"chat.completion.chunk","created":1793232002,"model":"llama3.2","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
+
+data: [DONE]
+

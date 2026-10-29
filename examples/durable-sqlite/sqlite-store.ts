@@ -9,13 +9,17 @@
 // lock up front, so between the compare and the write no other connection —
 // in this process or another one on the same file — can claim the key.
 // DatabaseSync is synchronous, so each method runs start to finish in one turn.
+// That is also what makes it a TransactionalStore: `stepTx` hands `fn` the
+// connection inside the same transaction, and `fn`, being synchronous, cannot
+// let anything else in before the record is written.
 
 import type { DatabaseSync, SQLOutputValue } from 'node:sqlite'
 import type { Json } from '@nonchalant/core'
 import { Fenced } from '@nonchalant/durable'
-import type { DeadLetter, Logged, StepRecord, Store } from '@nonchalant/durable'
+import type { DeadLetter, Logged, StepRecord, TransactionalStore } from '@nonchalant/durable'
 
-export interface SqliteStore extends Store {
+/** A local step writes through the connection itself, inside the transaction that records it. */
+export interface SqliteStore extends TransactionalStore<DatabaseSync> {
   /** The messages this key gave up on, oldest first. */
   dead(key: string): DeadLetter[]
   /** Forget answers committed before `before`: run it on a schedule as the retention window. */
@@ -76,6 +80,7 @@ export function sqliteStore(db: DatabaseSync, now: () => number = Date.now): Sql
     wakeIfNone: db.prepare('UPDATE instances SET wake_at = ? WHERE key = ? AND wake_at IS NULL'),
     remaining: db.prepare('SELECT EXISTS (SELECT 1 FROM log WHERE key = ? AND seq > ?) AS any'),
     steps: db.prepare('SELECT idx, name, result FROM steps WHERE key = ? AND seq = ? ORDER BY id'),
+    stepAt: db.prepare('SELECT result FROM steps WHERE key = ? AND seq = ? AND idx = ?'),
     commit: db.prepare('UPDATE instances SET snapshot = ?, version = ?, cursor = ?, wake_at = ? WHERE key = ?'),
     answer: db.prepare('INSERT OR REPLACE INTO results (key, call_id, answer, at) VALUES (?, ?, ?, ?)'),
     bury: db.prepare('INSERT INTO dead (key, seq, msg, call_id, error) VALUES (?, ?, ?, ?, ?)'),
@@ -132,6 +137,17 @@ export function sqliteStore(db: DatabaseSync, now: () => number = Date.now): Sql
     putStep: (key, epoch, seq, index, name, result, wakeAt) => owned(key, epoch, () => {
       q.putStep.run(key, seq, index, name, JSON.stringify(result))
       if (wakeAt !== undefined) q.wake.run(wakeAt, key)
+    }),
+
+    // fn writes through `db` inside the same BEGIN IMMEDIATE as the epoch
+    // compare and the record: a throw from fn, or a result JSON cannot hold,
+    // rolls back all three
+    stepTx: (key, epoch, seq, index, name, fn) => owned(key, epoch, () => {
+      const done = q.stepAt.get(key, seq, index)
+      if (done !== undefined) return JSON.parse(String(done['result'])) as Json
+      const result = JSON.stringify(fn(db))
+      q.putStep.run(key, seq, index, name, result)
+      return JSON.parse(result) as Json
     }),
 
     steps: (key, seq) => read(() => q.steps.all(key, seq).map((row): StepRecord => ({

@@ -9,10 +9,15 @@
 // The two extras a real adapter runs out of band — listing dead letters and
 // the answer-retention sweep — are part of the harness because their data is
 // written through the port.
+//
+// A TransactionalStore runs `transactionalConformance` as well, with a harness
+// that can write and read one row through its database:
+//
+//   transactionalConformance((now) => ({ store, put, get }), { describe, it, expect })
 
 import type { Json } from '@nonchalant/core'
 import { Fenced } from './store.ts'
-import type { DeadLetter, Store } from './store.ts'
+import type { DeadLetter, Store, TransactionalStore } from './store.ts'
 
 export interface ConformanceStore extends Store {
   /** The messages a key gave up on, oldest first. */
@@ -407,6 +412,146 @@ export function storeConformance(
         expect(await store.result('k', 'old')).toBe(undefined)
         expect(await store.result('k', 'new')).toBe(2)
       })
+    })
+  })
+}
+
+// ---------- the transactional contract ----------
+
+/** What the transactional suite needs: the store, and one way to write and read a row through it. */
+export interface TxHarness<Tx> {
+  store: TransactionalStore<Tx>
+  /** Write row `id` through `tx`, inside the step's transaction. */
+  put(tx: Tx, id: string, value: number): void
+  /** Row `id` as committed, read outside any transaction; undefined if it was never written. */
+  get(id: string): number | undefined | Promise<number | undefined>
+}
+
+/**
+ * Register the `stepTx` conformance tests, for an adapter that is a
+ * `TransactionalStore`; run `storeConformance` on it as well. Each crash
+ * point inside a local step is a test: before its transaction, inside `fn`
+ * when it throws, at commit (a result the store cannot record), and after
+ * commit before the result returns (a later activation asks again).
+ */
+export function transactionalConformance<Tx>(
+  make: (now: () => number) => TxHarness<Tx> | Promise<TxHarness<Tx>>,
+  { describe, it, expect }: ConformanceTest,
+): void {
+  const fresh = async (): Promise<TxHarness<Tx> & { calls: number; key: string; epoch: number; seq: number; step: (index: number, value: number, result?: unknown) => Promise<Json> }> => {
+    const h = await make(() => 0)
+    const { epoch } = await h.store.load('k')
+    const seq = await h.store.append('k', epoch, 'm')
+    const run = {
+      ...h,
+      calls: 0,
+      key: 'k',
+      epoch,
+      seq,
+      /** Step `index` of the message, writing row `r${index}` = value and returning `result` (default { wrote: value }). */
+      step: (index: number, value: number, result: unknown = { wrote: value }) =>
+        h.store.stepTx('k', run.epoch, seq, index, `write ${index}`, (tx) => {
+          run.calls++
+          h.put(tx, `r${index}`, value)
+          return result as Json
+        }),
+    }
+    return run
+  }
+
+  const rejection = async (p: Promise<unknown>): Promise<unknown> => {
+    try {
+      await p
+      return undefined
+    } catch (e) {
+      return e
+    }
+  }
+
+  describe('TransactionalStore conformance', () => {
+    it('runs fn once, and lands its rows and the step record together', async () => {
+      const t = await fresh()
+      expect(await t.step(0, 7)).toStrictEqual({ wrote: 7 })
+      expect(t.calls).toBe(1)
+      expect(await t.get('r0')).toBe(7)
+      expect(await t.store.steps('k', t.seq)).toStrictEqual([{ index: 0, name: 'write 0', result: { wrote: 7 } }])
+    })
+
+    it('records a local step among the plain ones, in the order written', async () => {
+      const t = await fresh()
+      await t.store.putStep('k', t.epoch, t.seq, 0, 'charge', 'r1')
+      await t.step(1, 1)
+      await t.store.putStep('k', t.epoch, t.seq, 2, 'ship', null)
+      expect(await t.store.steps('k', t.seq)).toStrictEqual([
+        { index: 0, name: 'charge', result: 'r1' },
+        { index: 1, name: 'write 1', result: { wrote: 1 } },
+        { index: 2, name: 'ship', result: null },
+      ])
+    })
+
+    // the crash before the transaction: nothing of the step exists, so the next activation runs it once
+    it('a step never begun leaves nothing, and the next activation runs fn once', async () => {
+      const t = await fresh()
+      t.epoch = (await t.store.load('k')).epoch
+      expect(await t.step(0, 3)).toStrictEqual({ wrote: 3 })
+      expect(t.calls).toBe(1)
+      expect(await t.get('r0')).toBe(3)
+    })
+
+    it('fn throwing rolls back its rows, records nothing, and rejects with its own error', async () => {
+      const t = await fresh()
+      const boom = new Error('boom')
+      const e = await rejection(t.store.stepTx('k', t.epoch, t.seq, 0, 'write 0', (tx) => {
+        t.put(tx, 'r0', 5)
+        throw boom
+      }))
+      expect(e).toBe(boom)
+      expect(await t.get('r0')).toBe(undefined)
+      expect(await t.store.steps('k', t.seq)).toStrictEqual([])
+      expect(await t.step(0, 6)).toStrictEqual({ wrote: 6 }) // the redelivery runs it afresh
+      expect(await t.get('r0')).toBe(6)
+    })
+
+    // the crash at commit: the record cannot be written, so the transaction does not commit
+    it('a result that cannot be recorded rolls back fn’s rows', async () => {
+      const t = await fresh()
+      expect((await rejection(t.step(0, 5, 10n))) !== undefined).toBe(true)
+      expect(await t.get('r0')).toBe(undefined)
+      expect(await t.store.steps('k', t.seq)).toStrictEqual([])
+    })
+
+    // the crash after commit, before the result returned: a later activation asks again
+    it('after commit, a later activation gets the record back without calling fn', async () => {
+      const t = await fresh()
+      await t.step(0, 7)
+      t.epoch = (await t.store.load('k')).epoch
+      expect(await t.step(0, 8)).toStrictEqual({ wrote: 7 })
+      expect(t.calls).toBe(1)
+      expect(await t.get('r0')).toBe(7)
+      expect(await t.store.steps('k', t.seq)).toStrictEqual([{ index: 0, name: 'write 0', result: { wrote: 7 } }])
+    })
+
+    it('a stale epoch is refused with Fenced before fn runs, and changes nothing', async () => {
+      const t = await fresh()
+      await t.store.putStep('k', t.epoch, t.seq, 0, 'nap:deadline', 500, 500)
+      const stale = t.epoch
+      await t.store.load('k')
+      t.epoch = stale
+      expect(await rejection(t.step(1, 9)) instanceof Fenced).toBe(true)
+      expect(t.calls).toBe(0)
+      expect(await t.get('r1')).toBe(undefined)
+      expect(await t.store.steps('k', t.seq)).toStrictEqual([{ index: 0, name: 'nap:deadline', result: 500 }])
+      expect(await t.store.due(499, 499, 10)).toStrictEqual([])
+    })
+
+    it('two overlapping calls for one step run fn once and return the same record, wherever the second starts', async () => {
+      const t = await fresh()
+      for (const gap of GAPS) {
+        const [a, b] = await overlapping(() => t.step(gap, gap + 1), gap)
+        expect([a, b]).toStrictEqual([{ wrote: gap + 1 }, { wrote: gap + 1 }])
+        expect(await t.get(`r${gap}`)).toBe(gap + 1)
+      }
+      expect(t.calls).toBe(GAPS.length)
     })
   })
 }

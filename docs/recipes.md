@@ -184,6 +184,8 @@ tr({ key: row.id, class: () => (selected()[row.id] === true ? 'danger' : '') },
 Multi-select uses the same shape: add or remove one key per message.
 `examples/js-framework-benchmark` holds it to budget: selecting a row among
 1,000 runs two bindings and writes two attributes (`bench.test.ts`).
+`examples/charts` stores a chart's series the same way, as ids plus a record of
+values, so changing one value writes one SVG attribute (`charts.test.ts`).
 
 ## A spreadsheet built from derives
 
@@ -361,6 +363,215 @@ The mailbox has a single writer only while one node owns its name. If several
 hosts can activate the same ID, the store needs leases or fencing. The library
 does not provide that coordination. [Hosting safely](hosting.md)
 covers the boundary.
+
+## Long batch jobs, one message per item
+
+`@nonchalant/durable` commits once per message: the state, the cursor past
+the message, and any call answers are written together when the process asks
+for its next message ([the transaction boundary](server.md#the-transaction-boundary-is-one-message)).
+A job that loops over N items inside one message commits nothing until the
+end. A crash at item N − 1 redelivers the whole message: its completed steps
+come back from the journal, but the restored state is from before item 0, and
+that one message's step journal holds N records. The loop also never reads
+its mailbox, so a cancel or an approval waits until the last item. Handle one
+item per message instead. The job casts itself a `next` tagged with its run and
+position, and each item commits on its own:
+
+<!-- ts-prelude
+import type { Call, Cast } from '@nonchalant/core'
+import type { DurableProc } from '@nonchalant/durable'
+-->
+```ts
+type Item = { id: string; risky: boolean }
+
+interface Source {
+  /** The item at a position. Items stay in their source; the snapshot holds a position. */
+  item(at: number): Promise<Item>
+  /** Write one item, refusing a key it has already applied. */
+  write(id: string, key: string, signal: AbortSignal): Promise<string>
+}
+
+type Batch = {
+  status: 'idle' | 'running' | 'waiting' | 'cancelled' | 'done'
+  run: number                  // each start is a new run
+  at: number                   // the next item to handle
+  total: number
+  written: number
+  skipped: number
+  approved: boolean | null     // the decision on the risky item at `at`
+}
+
+type BatchMsg =
+  | Cast<{ type: 'start'; total: number }>
+  | Cast<{ type: 'next'; run: number; at: number }>
+  | Cast<{ type: 'cancel' }>
+  | Call<{ type: 'decide'; ok: boolean; callId: string }, boolean>
+
+const idle: Batch = { status: 'idle', run: 0, at: 0, total: 0, written: 0, skipped: 0, approved: null }
+
+const batch: DurableProc<Batch, BatchMsg, { id: string; source: Source }> = async function* (self, { source }, d) {
+  let s = d.restored ?? idle
+  yield s
+  for await (const msg of self) {
+    switch (msg.type) {
+      case 'start':
+        if (s.status === 'running' || s.status === 'waiting') continue
+        s = { ...idle, status: 'running', run: s.run + 1, total: msg.total }
+        self.cast({ type: 'next', run: s.run, at: 0 })
+        break
+      case 'cancel':
+        if (s.status !== 'running' && s.status !== 'waiting') continue
+        s = { ...s, status: 'cancelled' }
+        break
+      case 'decide':
+        if (s.status !== 'waiting') {
+          msg.reply(false)
+          continue
+        }
+        s = { ...s, status: 'running', approved: msg.ok }
+        msg.reply(true)
+        self.cast({ type: 'next', run: s.run, at: s.at })
+        break
+      case 'next': {
+        if (s.status !== 'running' || msg.run !== s.run || msg.at !== s.at) continue   // a replayed or stale token
+        const item = await d.step(`read ${s.at}`, () => source.item(s.at))
+        if (item.risky && s.approved === null) {
+          s = { ...s, status: 'waiting' }            // nothing is cast: the decision resumes the job
+          break
+        }
+        if (item.risky && !s.approved) s = { ...s, skipped: s.skipped + 1 }
+        else {
+          await d.step(`write ${item.id}`, (key) => source.write(item.id, key, self.signal))
+          s = { ...s, written: s.written + 1 }
+        }
+        const at = s.at + 1
+        s = { ...s, at, approved: null, status: at < s.total ? 'running' : 'done' }
+        if (s.status === 'running') self.cast({ type: 'next', run: s.run, at })
+        break
+      }
+    }
+    yield s
+  }
+}
+```
+
+The load-bearing parts:
+
+- **The token ignores a duplicate.** A replayed message runs its `self.cast`
+  again, so after a crash there can be two `next` messages for one position.
+  The first one handles the item and moves `at`. The second no longer matches
+  `s.at` and is dropped with `continue`, which means no state change and no
+  yield. The run number does the same for a token left over from a
+  cancelled or finished run.
+- **Progress is the state.** `at`, `written`, and `skipped` are what a progress
+  bar binds to, locally or over the wire, and a restart resumes from the last
+  committed position.
+- **Cancel and the gate are messages.** They queue behind the item in flight,
+  so they act between items and never in the middle of one. At the gate the
+  job yields `waiting` and casts nothing, so the waiting is committed and
+  survives a restart. The decision is a `call` whose `callId` names the
+  decision (`gate-${run}-${at}`), so a retried click gets the recorded answer.
+- **The write is a step,** and its idempotency key goes to the destination.
+  The item is read in a step as well, so a replay sees the same item even if
+  the source has changed since.
+
+Keep per-run lists out of the snapshot, or keep them small. Every commit
+writes the whole snapshot, so a state that lists every item (with a status
+for each) makes each item's commit cost grow with the length of the run. Hold
+a position and counters, read the items from their source by position, and
+cap anything you do keep, such as the ids of the last few failures.
+`examples/job` keeps its twelve records in state because twelve is small.
+
+Each `next` here awaits real I/O, so the event loop turns between items. A
+batch of purely local work should wait on a timer between items instead, as
+[the Web Worker recipe](#using-the-wire-with-a-web-worker) explains.
+
+`examples/job` is this shape with a destination that counts its own writes.
+`job.test.ts` kills it mid-item, after a write landed but before its answer
+was journaled, and at the gate, and asserts with exact counts that each record
+is written once and that cancel stops after the item in flight.
+
+## Replay-safe local writes
+
+A `step` executes at least once and is recorded exactly once
+([what it guarantees](server.md#what-it-guarantees-and-what-it-does-not)).
+If the process dies after `fn` has written but before the step's result is
+recorded, the replay runs `fn` again under the same idempotency key,
+`key#seq#index`. A remote service takes that key and refuses a repeat. A write
+to your own table needs the same protection when the store can't commit the
+write and the step's record in one transaction. When it can (a
+`TransactionalStore`, such as the SQLite example), use
+[`d.local`](server.md#writes-to-the-stores-own-database-local) instead; it
+writes once and needs none of what follows.
+
+A versioned write (compare and set on a `version` column) is where this
+breaks. The first attempt moved the row from version 7 to 8. The replay
+expects 7, finds 8, and reports a conflict. The message throws on every
+attempt. With `maxAttempts` it ends up dead-lettered
+([poison messages](server.md#poison-messages)). The row was changed, but the
+process state never recorded that change. Without `maxAttempts` the message
+is retried on every activation, and the key never gets past it.
+
+The fix is to store, on each row, the idempotency key of the step that last
+changed it. A write that finds its own key there is a replay of a write that
+already landed, and it counts as success:
+
+<!-- ts-prelude
+import type { Cast } from '@nonchalant/core'
+import type { DurableProc } from '@nonchalant/durable'
+-->
+```ts
+type Row = { id: string; balance: number; version: number; lastKey: string | null }
+
+interface Table {
+  get(id: string): Row | undefined
+  /** Store `next` only if the row is still at version `expected`. */
+  replace(next: Row, expected: number): boolean
+}
+
+declare const accounts: Table
+
+/** Move a balance by `delta`, once per idempotency key. */
+function adjust(table: Table, id: string, delta: number, key: string): number {
+  const row = table.get(id)
+  if (row === undefined) throw new Error(`no account ${id}`)
+  if (row.lastKey === key) return row.balance        // this step already landed: success
+  const next = { ...row, balance: row.balance + delta, version: row.version + 1, lastKey: key }
+  if (!table.replace(next, row.version)) throw new Error(`account ${id} changed underneath`)
+  return next.balance
+}
+
+type Wallet = { balance: number | null }
+type WalletMsg = Cast<{ type: 'debit'; amount: number }>
+
+const wallet: DurableProc<Wallet, WalletMsg, { id: string }> = async function* (self, { id }, d) {
+  let s = d.restored ?? { balance: null }
+  yield s
+  for await (const msg of self) {
+    switch (msg.type) {
+      case 'debit': {
+        const balance = await d.step('debit', (key) => adjust(accounts, id, -msg.amount, key))
+        s = { ...s, balance }
+        break
+      }
+    }
+    yield s
+  }
+}
+```
+
+Without the `lastKey` check, the replay after a crash between `replace` and
+the step's record is the conflict described above. With it, the replay
+returns the balance the first attempt wrote, the step is recorded, and the
+message commits.
+
+The `lastKey` column remembers only the last write. That is enough when one
+process owns the row, because the replay of a message is that process's next
+write: nothing else can change the row between the crash and the replay. If
+several writers share a row, another write can replace `lastKey` before the
+replay arrives, and the replay would apply twice. For shared rows, record the
+applied keys in their own table, written in the same local transaction as the
+row, the way the destination in `examples/job` keeps `applied`.
 
 ## A deadline on `call`
 

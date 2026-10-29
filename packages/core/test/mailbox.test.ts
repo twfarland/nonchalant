@@ -3,7 +3,7 @@
 // process around it.
 
 import { describe, it, expect, vi } from 'vitest'
-import { Fifo, Mailbox, type MailboxHooks } from '../src/mailbox.ts'
+import { Fifo, Mailbox, selfFor, type MailboxHooks } from '../src/mailbox.ts'
 
 // the backing array, to pin when compaction happens
 const backing = <T>(q: Fifo<T>): (T | undefined)[] => (q as unknown as { items: (T | undefined)[] }).items
@@ -218,5 +218,32 @@ describe('Mailbox', () => {
     expect(await taken).toStrictEqual({ value: undefined, done: true })
     await tick()
     expect(log).toStrictEqual(['idle', 'drop'])
+  })
+})
+
+describe('Self iterators', () => {
+  it('return() withdraws a parked next(), so the next reader gets the message', async () => {
+    const box = new Mailbox<number>({})
+    const self = selfFor(box, { signal: new AbortController().signal, cast: (m) => box.push(m), spawn: () => undefined as never, busy: () => ({ [Symbol.dispose]: () => {} }) })
+    const first = self[Symbol.asyncIterator]()
+    const abandoned = first.next()
+    await first.return?.()
+    expect(await abandoned).toStrictEqual({ value: undefined, done: true })
+    const second = self[Symbol.asyncIterator]()
+    const taken = second.next()
+    box.push(1)
+    expect(await taken).toStrictEqual({ value: 1, done: false })
+  })
+
+  it('return() after a delivery changes nothing', async () => {
+    const box = new Mailbox<number>({})
+    const self = selfFor(box, { signal: new AbortController().signal, cast: (m) => box.push(m), spawn: () => undefined as never, busy: () => ({ [Symbol.dispose]: () => {} }) })
+    const it = self[Symbol.asyncIterator]()
+    const taken = it.next()
+    box.push(1)
+    await it.return?.()
+    expect(await taken).toStrictEqual({ value: 1, done: false })
+    box.push(2)
+    expect(box.queue.size()).toBe(1)
   })
 })

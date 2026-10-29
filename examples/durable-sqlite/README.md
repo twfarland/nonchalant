@@ -41,6 +41,12 @@ write lock up front, so no other connection, in this process or another on the
 same file, can claim the key between the compare and the write. A stale epoch
 throws `Fenced` inside the transaction, which rolls it back.
 
+It is also a `TransactionalStore<DatabaseSync>`, so a durable body can use
+`d.local`. `stepTx` runs inside the same `BEGIN IMMEDIATE`: it compares the
+epoch, returns an existing record without calling `fn`, and otherwise calls
+`fn(db)` and inserts its record. A throw from `fn`, or a result JSON can't
+hold, rolls all of it back. `fn` must not open a transaction of its own.
+
 `dead(key)` and `prune(before)` are the out-of-band extras: listing a key's dead
 letters, and the retention sweep for call answers, which you would run on a
 timer.
@@ -51,7 +57,19 @@ timer.
 database. It then runs a durable process on a file, disposes it partway
 through a message, closes the file, and reopens it. Two things are checked
 there: the process resumes without repeating the charge it already made, and a
-scheduler on the reopened file wakes a sleep that the crash cut short. The
+scheduler on the reopened file wakes a sleep that the crash cut short. It also runs `transactionalConformance`.
+
+`multiprocess.test.ts` starts three OS processes (`worker.ts`) on one file.
+Each one hosts every account in `accounts.ts` and keeps claiming keys from
+the others. The test SIGKILLs a random worker every 50 to 250 ms and starts a
+new one. Then it drains what is left, rebuilds the history from the tables, and
+checks three things: no local write happened twice (one `applied` row per
+deposit), no message was committed twice (each account's committed state
+matches its rows exactly), and no answer changed (every caller of a callId
+heard the recorded answer). It takes a few seconds by default.
+`DURABLE_SQLITE_SOAK_MS=60000` runs it for a minute.
+
+The
 file is skipped with a reason where `node:sqlite` cannot be imported. On Node
 22.12 and earlier it needs `--experimental-sqlite`, which `vitest.config.ts`
 passes when the running Node recognises the flag.

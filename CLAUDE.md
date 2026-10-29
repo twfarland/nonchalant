@@ -22,8 +22,16 @@ the model; `README.md` is the front page.
 - `pnpm dev` — vite; the doc site at /, the example gallery at /examples/
 - `pnpm build:site` — the static Pages build (doc site + gallery) into `dist/`
 - `pnpm cart-server` / `pnpm chat-server` — the demos' WebSocket hosts
+- `pnpm models` — the Quint simulator over the durable and wire models, plus
+  the fixed bugs they must still catch (`--samples n`, `--only name`);
+  `pnpm models:verify` — Apalache bounded checking (minutes; nightly).
+  `pnpm quint …` runs Quint itself (it starts Apalache's server on Windows,
+  where Quint's own launch fails)
+- `node --experimental-strip-types --no-warnings --expose-gc --conditions=source bench/soak.ts --duration 10m`
+  — the chat and cart hosts under synthetic load, heap against the room budget
 CI (`.github/workflows/ci.yml`) runs check + test on Node 22 and 24, and
-verify:pack, on every push and pull request.
+verify:pack, on every push and pull request; `models.yml` runs `pnpm models`
+on changes to durable or wire, and Apalache nightly.
 
 ## Hard rules
 - `strict` TS everywhere; zero `any` in public signatures. The
@@ -41,12 +49,17 @@ verify:pack, on every push and pull request.
   ≤ 100µs; the env override can only tighten), `examples/mario/mario.golden.test.ts`
   (1 view yield, exactly 2 DOM writes in the busiest frame, 0 structural ops),
   `examples/js-framework-benchmark/bench.test.ts` (exact move/write/listener
-  counts per keyed-list operation),
+  counts per keyed-list operation), `examples/charts/charts.test.ts` (one
+  attribute per changed value, one node per appended point, zero writes to a
+  removed mark),
   `test/room-memory.test.ts` (heap per idle chat room),
   `process.leaks.test.ts` (nothing retained after dispose).
 - Bundle size is not capped. Features, elegance, and replacing a stack of
   libraries matter more; keep size within reason and check it with
   `pnpm size`, but don't bend a design to shave bytes.
+- The Quint models (`packages/durable/spec/`, `packages/wire/spec/quint/`)
+  describe the code as it is: a change to the journal or the session updates
+  the model, regenerates its traces, and keeps `pnpm models` green.
 - `packages/wire/spec/` is a cross-language contract. Changing the protocol or
   patch semantics means updating the vectors and `spec/README.md` together —
   external hosts certify against those files.
@@ -136,7 +149,9 @@ Structure:
   and the `instrument()` sink — one null check per event site when unused);
   the registry (`registry.ts` + `key.ts`). `graph.ts` also holds
   `binding`/`rebind`, an effect whose body swaps in place (how dom rebinds
-  without recreating), and a source's internal `commit(base, next, patch)`:
+  without recreating; a binding created under `untracked` inside a running
+  effect *follows* it — queued after it, never owned by it — which is why a
+  removed keyed row gets no write), and a source's internal `commit(base, next, patch)`:
   publication without discovery, for producers that already know their ops
   (`docs/internals/publication.md`; `paths.ts` alone decides what an op
   wakes). `reducer.ts` is optional sugar, like `cell`.
@@ -146,7 +161,11 @@ Structure:
   planning), `attribute.ts`, `events.ts`, `report.ts`.
 - `packages/wire` — `protocol.ts` codec, transports, `client.ts` (connect,
   with `pump.ts`/`entry.ts`), `host.ts` (expose, with `screen.ts`/`watch.ts`),
-  `spec/` conformance vectors.
+  `spec/` conformance vectors (including `session-*` reconnect vectors);
+  `spec/quint/` the session model, whose committed traces `test/model.test.ts`
+  replays through real `connect`/`expose` over a manual `memoryPair`. A
+  transport never delivers a message from an earlier connection into a
+  healed one (`test/partition.test.ts`).
 - `packages/durable` — `durable(proc)`: a message journal, an effect journal
   (`step`), durable calls (`call`), timers with a `scheduler`, and the
   eight-method `Store` port (epoch-fenced; answers commit atomically with the
@@ -157,19 +176,33 @@ Structure:
   pass. The in-memory adapter is the only one in packages/, deliberately — a
   real store belongs wherever its driver does; `examples/durable-sqlite` shows
   one (built-in `node:sqlite`) certified against the suite.
+  A `TransactionalStore<Tx>` adds `stepTx`, which gives a body `d.local`: a
+  synchronous write to the store's own database, recorded in the same
+  transaction, so it happens once (`memoryTxStore` is the reference;
+  `transactionalConformance` certifies; the SQLite example implements it and
+  kills worker processes on one file in `multiprocess.test.ts`). `spec/` holds
+  the Quint models (`durable.qnt` the journal and scheduler, `durable_tx.qnt`
+  transactional steps, `durable_bugs.qnt` the fixed bugs they must catch);
+  `test/model.test.ts` replays their committed traces through the real
+  wrapper, `crash-points.test.ts` kills the host at every store write, and
+  `findings.test.ts` pins each bug the models found.
   Backend-facing but isomorphic; `docs/server.md` is its front page.
 - `packages/host` — the Node WebSocket host: `index.ts` (`serve`) over
   `options.ts` (validation), `rate.ts` (token buckets keyed per client),
-  `http.ts` (upgrade gate, /schema), `session.ts` (per-connection wiring).
+  `http.ts` (upgrade gate, /schema, and standing in front of a shared app
+  server's handlers), `session.ts` (per-connection wiring). Defaults suit a
+  local app: loopback bind, loopback origins, a watch cap; `docs/hosting.md`
+  has the threat model per deployment shape.
 - `packages/inspect` — the inspector (process tree, timeline, time travel),
   built on `instrument()` and rendered with nonchalant itself; `?inspect` on
   the todomvc and agent examples; `docs/inspect.md`.
 - `examples/` — the demo ladder (see its README); `mario/`, `7guis/cells`,
   `worker/`, `agent/`, `durable-sqlite/` (Node-only), and
-  `js-framework-benchmark/` (count budgets) carry their own test files. `agent/` is the
+  `js-framework-benchmark/` and `charts/` (count budgets) carry their own test files. `agent/` is the
   full-stack claim in miniature: an agent loop, its tools, and a human-approval
   gate, all processes, all durable, rendered by the same bindings as the
-  counter. `multi-agent/` adds delegation, hand-off, and a shared budget;
+  counter; `claude.ts` and `openai.ts` are real `Model` adapters on plain
+  `fetch`, tested against hand-written fixtures. `multi-agent/` adds delegation, hand-off, and a shared budget;
   `delegation/` folds parallel sub-agent streams into one live call tree;
   `messaging/` puts a bus and a work queue behind ports with in-memory
   adapters. `job/` is the overview's lead demo: a durable import job on an
@@ -177,7 +210,8 @@ Structure:
   progress, cancel, a `call()` approval gate, a client partition, and a worker
   kill; `job.test.ts` pins each failure case with exact counts.
 - `bench/` — the `pnpm bench` harness (state, views, run); its output is the
-  measured tables in `docs/performance.md`.
+  measured tables in `docs/performance.md`. `bench/soak.ts` is the long-run
+  heap check for the chat and cart hosts.
 - `docs/internals/` — contributor notes on core's mechanisms and invariants
   (reconcile, track, graph, process, registry, the DOM sink), with an architecture overview
   in its README. Update these when you change how a mechanism works.

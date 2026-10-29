@@ -88,6 +88,13 @@ let activeSub: ReactiveNode | undefined
 // a stack so nested runs finalize only their own recordings.
 const openGates: Gate[] = []
 
+// A binding created under `untracked` while an effect runs *follows* it: the
+// binding's `subs` is a stub link naming the effect, shared by everything
+// created in that untracked call. enqueue walks `subs.sub`, so a woken
+// follower queues the effect ahead of itself, while the stub sits in no dep
+// list: the effect's re-runs neither prune nor purge its followers.
+let follow: ReactiveNode | undefined
+let followStub: Link | undefined
 
 const { link, unlink, propagate, checkDirty, shallowPropagate } = createReactiveSystem({
   update(node: ReactiveNode): boolean {
@@ -357,11 +364,11 @@ function updateSignal(s: SignalNode): boolean {
 
 /** Run fn now and on every wake; returns a disposer. fn may return a cleanup run before each re-run and on dispose. */
 export function effect(fn: () => void | (() => void)): () => void {
-  const e = start(fn)
+  const e = start(fn, false)
   return () => disposeEffect(e)
 }
 
-function start(fn: () => void | (() => void)): EffectNode {
+function start(fn: () => void | (() => void), follows: boolean): EffectNode {
   const e: EffectNode = {
     fn,
     cleanup: undefined,
@@ -375,6 +382,8 @@ function start(fn: () => void | (() => void)): EffectNode {
   if (parent !== undefined) {
     link(e, parent, 0)
     parent.flags |= HAS_CHILD_EFFECT
+  } else if (follows && follow !== undefined) {
+    e.subs = followStub ?? (followStub = { sub: follow } as Link)
   }
   try {
     runBody(e)
@@ -448,7 +457,7 @@ declare const bindingBrand: unique symbol
 export type Binding = { readonly [bindingBrand]: true }
 
 /** effect(fn), keeping the node so a sink can later swap its body instead of recreating it. */
-export const binding = (fn: () => void | (() => void)): Binding => start(fn) as unknown as Binding
+export const binding = (fn: () => void | (() => void)): Binding => start(fn, true) as unknown as Binding
 
 /**
  * Replace a binding's body and run it once now, on the same node: its links
@@ -474,7 +483,11 @@ function disposeEffect(e: EffectNode): void {
   e.flags = 0
   disposeAllDepsInReverse(e)
   const sub = e.subs
-  if (sub !== undefined) unlink(sub)
+  // a follow stub is in no dep list; dropping it releases the effect it names
+  if (sub !== undefined) {
+    if (sub.dep === e) unlink(sub)
+    else e.subs = undefined
+  }
   if (e.cleanup) runCleanup(e)
 }
 
@@ -512,13 +525,24 @@ function purgeDeps(sub: ReactiveNode): void {
 /** Drain pending effect notifications now. Publishes otherwise batch to one flush per microtask. */
 export const flush = (): void => drain(run)
 
-/** Run fn with dependency tracking suspended — the "pull, don't subscribe" escape hatch. */
+/**
+ * Run fn with dependency tracking suspended — the "pull, don't subscribe"
+ * escape hatch. Bindings it creates while an effect runs follow that effect.
+ */
 export function untracked<T>(fn: () => T): T {
   const prevSub = activeSub
+  const prevFollow = follow
+  const prevStub = followStub
+  if (prevSub !== undefined) {
+    follow = prevSub
+    followStub = undefined
+  }
   activeSub = undefined
   try {
     return fn()
   } finally {
     activeSub = prevSub
+    follow = prevFollow
+    followStub = prevStub
   }
 }

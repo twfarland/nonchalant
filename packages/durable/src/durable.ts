@@ -21,7 +21,7 @@
 
 import type { Json, Proc, Self } from '@nonchalant/core'
 import { Fenced } from './store.ts'
-import type { DeadLetter, Logged, Store, StepRecord } from './store.ts'
+import type { DeadLetter, Logged, Store, StepRecord, TransactionalStore } from './store.ts'
 import { nextAttempt, plainly, recall, restore } from './replay.ts'
 
 export interface Durable<T> {
@@ -46,10 +46,26 @@ export interface Durable<T> {
   sleep(name: string, ms: number): Promise<void>
 }
 
+/** What a durable process gets when its store is a `TransactionalStore<Tx>`. */
+export interface DurableTx<T, Tx> extends Durable<T> {
+  /**
+   * Write to the store's own database exactly once: `fn` runs inside the
+   * transaction that records its result, so a crash leaves both or neither,
+   * and a replay returns the record without calling `fn`. `fn` is
+   * synchronous, because a transaction must not span an await; anything that
+   * leaves the database (a call, a cast, a charge) goes after it, never
+   * inside.
+   */
+  readonly local: <R extends Json>(name: string, fn: (tx: Tx) => R) => Promise<R>
+}
+
 export type DurableProc<T, In, Args> = (self: Self<In>, args: Args, durable: Durable<T>) => AsyncGenerator<T>
 
-export interface DurableOpts<T, Args> {
-  store: Store
+/** A durable process body that runs on a `TransactionalStore<Tx>`, and so gets `local`. */
+export type DurableTxProc<T, In, Args, Tx> = (self: Self<In>, args: Args, durable: DurableTx<T, Tx>) => AsyncGenerator<T>
+
+export interface DurableOpts<T, Args, S extends Store = Store> {
+  store: S
   /** The storage identity of this instance — usually the registry lookup args. */
   key: (args: Args) => string
   /** Wall clock, for `sleep`. Injected so tests do not wait. Default `Date.now`. */
@@ -100,11 +116,20 @@ export const delay = (ms: number, signal: AbortSignal): Promise<void> =>
     signal.addEventListener('abort', onAbort, { once: true })
   })
 
+export function durable<T extends Json, In extends Json | DurableCall, Args, Tx>(
+  proc: DurableTxProc<T, In, Args, Tx>,
+  opts: DurableOpts<T, Args, TransactionalStore<Tx>>,
+): Proc<T, In, Args>
 export function durable<T extends Json, In extends Json | DurableCall, Args>(
   proc: DurableProc<T, In, Args>,
   opts: DurableOpts<T, Args>,
+): Proc<T, In, Args>
+export function durable<T extends Json, In extends Json | DurableCall, Args>(
+  proc: (self: Self<In>, args: Args, durable: DurableTx<T, unknown>) => AsyncGenerator<T>,
+  opts: DurableOpts<T, Args>,
 ): Proc<T, In, Args> {
   const { store, now = Date.now, version = 0, migrate, maxAttempts = Infinity, redeliverAfter = 30_000 } = opts
+  const transactional = 'stepTx' in store ? (store as TransactionalStore<unknown>) : undefined
 
   return async function* (self: Self<In>, args: Args): AsyncGenerator<T> {
     const key = opts.key(args)
@@ -121,9 +146,11 @@ export function durable<T extends Json, In extends Json | DurableCall, Args>(
     let stepIndex = 0
     let recorded: StepRecord[] = []
     let answers: [string, Json][] = []
+    let skipped: string[] = [] // callIds latest() passed over to take the message in flight
 
     // journaled messages waiting for the process; one reader, ended by the signal
     const inbox: Logged[] = []
+    const replayed = new Set<number>() // seqs that were pending at load, until latest() has checked them
     let wake = (): void => {}
 
     // Busy while a message is unacknowledged: a registry must not evict work
@@ -154,6 +181,11 @@ export function durable<T extends Json, In extends Json | DurableCall, Args>(
       for (const reply of waiting.get(callId) ?? []) reply(answer)
       waiting.delete(callId)
     }
+    // core rejects a call its mailbox lets go of undelivered; latest() is the durable mailbox doing that
+    const drop = (callId: string): void => {
+      for (const reply of waiting.get(callId) ?? []) reply(Promise.reject(new Error('nonchalant/durable: call dropped — latest() passed over it')))
+      waiting.delete(callId)
+    }
 
     // a store failure is never the message's fault, so it must not count as an attempt
     const write = <R>(p: Promise<R>): Promise<R> =>
@@ -166,14 +198,34 @@ export function durable<T extends Json, In extends Json | DurableCall, Args>(
     // restart is a redelivery, not a special mode
     for (const logged of await store.pending(key, cursor)) {
       if (logged.callId !== undefined) waiting.set(logged.callId, [])
+      replayed.add(logged.seq)
       push(logged)
+    }
+
+    // How many queued messages latest() takes: all of them, or up to the
+    // oldest one an earlier activation started, whose recorded steps would
+    // otherwise stand with the rest never run (two can have started: a
+    // latest() activation that died, then a plain one). Only a replayed
+    // message can have started, and one found unstarted stays so: nothing
+    // else writes its steps.
+    const upToStarted = async (): Promise<number> => {
+      for (let i = 0; i < inbox.length; i++) {
+        const { seq } = inbox[i] as Logged
+        if (!replayed.has(seq)) continue
+        replayed.delete(seq)
+        if ((await store.steps(key, seq)).length > 0) return i + 1
+      }
+      return inbox.length
     }
 
     // A store that will not accept a message must crash the process rather than
     // drop it: handling a message that was never written down is the one thing
     // durability cannot survive. The rejection is raced against delivery below,
     // so it surfaces the next time the process asks for a message.
+    // The appender runs beside the message in flight, so its failure does not
+    // touch `inside`: a handler that throws after it still threw on its own.
     let broken = false
+    let superseded = false // an append was refused with Fenced: the key is another activation's
     let fail: (e: unknown) => void = () => {}
     const failed = new Promise<never>((_, reject) => {
       fail = reject
@@ -183,13 +235,30 @@ export function durable<T extends Json, In extends Json | DurableCall, Args>(
     // one serialized appender, so the log order is the delivery order for both
     // outside messages and the process's own self-casts
     let appending: Promise<void> = Promise.resolve()
+    // Casts taken once the log refuses writes were never written down, and
+    // core keeps a crashed instance's queued casts for its restart: so they go
+    // back to the mailbox when this instance ends, in the order they came.
+    // Calls need nothing: the crash rejects every call it leaves unanswered.
+    const held: In[] = []
+    const keep = (msg: In): void => {
+      if (typeof (msg as { reply?: unknown }).reply === 'function') return
+      if (self.signal.aborted) self.cast(msg)
+      else held.push(msg)
+    }
+    // one reader of the outside mailbox; on abort it lets go before the casts
+    // go back, so it does not take the first of them and requeue it last
+    const inbound = self[Symbol.asyncIterator]()
+    self.signal.addEventListener('abort', () => {
+      void inbound.return?.()
+      for (const msg of held.splice(0)) self.cast(msg)
+    }, { once: true })
     const journal = (msg: In): void => {
       appending = appending.then(async () => {
-        if (broken) return
+        if (broken) return keep(msg)
         try {
           const { reply, callId } = msg as { reply?: Reply; callId?: unknown }
           if (typeof reply !== 'function') {
-            push({ seq: await write(store.append(key, epoch, msg as Json, undefined, now() + redeliverAfter)), msg: msg as Json })
+            push({ seq: await store.append(key, epoch, msg as Json, undefined, now() + redeliverAfter), msg: msg as Json })
             return
           }
           // enforced here as well as in the types: a call journaled without an
@@ -202,33 +271,40 @@ export function durable<T extends Json, In extends Json | DurableCall, Args>(
           const answered = await store.result(key, callId)
           if (answered !== undefined) return settle(callId, answered) // asked and answered before: no work, no log entry
           const plain = plainly(msg as object)
-          push({ seq: await write(store.append(key, epoch, plain, callId, now() + redeliverAfter)), msg: plain, callId })
+          push({ seq: await store.append(key, epoch, plain, callId, now() + redeliverAfter), msg: plain, callId })
         } catch (e) {
           broken = true
+          if (e instanceof Fenced) superseded = true
+          else keep(msg)
           fail(e)
         }
       })
     }
 
     void (async () => {
-      for await (const msg of self) {
-        // a crashed instance's reader may still be waiting on a restarted
-        // process's mailbox: hand what it takes to the new instance
-        if (self.signal.aborted) return self.cast(msg)
-        journal(msg)
+      for (let r = await inbound.next(); !r.done; r = await inbound.next()) {
+        // taken in the turn this instance ended: it belongs to the next one
+        if (self.signal.aborted) return self.cast(r.value)
+        journal(r.value)
       }
     })()
 
+    // A dead letter records no answers, so it releases none: a caller is told
+    // only what a commit wrote down. Calls latest() passed over are dropped
+    // once the commit that acknowledges them lands.
     const commit = async (dead?: DeadLetter): Promise<void> => {
       if (handling <= cursor) return
-      const results = answers
+      const results = dead === undefined ? answers : []
+      const passed = skipped
       answers = []
+      skipped = []
       const wakeAt = now() + redeliverAfter // for the messages queued behind this one, if any
       await write(store.commit(key, epoch, dead === undefined
         ? { snapshot: latest, version, cursor: handling, results, wakeAt }
-        : { snapshot: before, version, cursor: handling, results: [], dead, wakeAt }))
+        : { snapshot: before, version, cursor: handling, results, dead, wakeAt }))
       cursor = handling
       for (const [callId, answer] of results) settle(callId, answer)
+      for (const callId of passed) drop(callId)
     }
 
     // `newest` skips to the last message queued; the ones it passes over are acknowledged with it
@@ -240,18 +316,24 @@ export function durable<T extends Json, In extends Json | DurableCall, Args>(
         while (inbox.length === 0 && !self.signal.aborted)
           await Promise.race([new Promise<void>((resolve) => (wake = resolve)), failed])
         if (self.signal.aborted) return { value: undefined as never, done: true }
-        current = (newest ? inbox.splice(0).pop() : inbox.shift()) as Logged
+        const taken = newest ? inbox.splice(0, await upToStarted()) : [inbox.shift() as Logged]
+        current = taken.pop() as Logged
+        for (const passed of taken) if (passed.callId !== undefined) skipped.push(passed.callId)
         const { seq, msg, callId } = current
         handling = seq
         before = latest
         stepIndex = 0
         recorded = await store.steps(key, seq)
         inside = true
-        // a call's reply is recorded with the commit, and released once it lands
-        return {
-          value: (callId === undefined ? msg : { ...(msg as object), reply: (res: Json) => answers.push([callId, res]) }) as In,
-          done: false,
+        // a call's reply is recorded with the commit, and released once it lands;
+        // the first one counts, as with core's reply
+        let replied = false
+        const reply = (res: Json): void => {
+          if (replied || callId === undefined) return
+          replied = true
+          answers.push([callId, res])
         }
+        return { value: (callId === undefined ? msg : { ...(msg as object), reply }) as In, done: false }
       },
     })
 
@@ -277,10 +359,38 @@ export function durable<T extends Json, In extends Json | DurableCall, Args>(
       return result
     }
 
-    const ctx: Durable<T> = {
+    const local = async <R extends Json>(name: string, fn: (tx: unknown) => R): Promise<R> => {
+      if (transactional === undefined) throw new Error(`nonchalant/durable: local step '${name}' needs a TransactionalStore`)
+      const seq = handling
+      const index = stepIndex++
+      const done = recall(recorded, index, name, key, seq)
+      if (done !== undefined) return done.result as R
+      self.signal.throwIfAborted()
+      let thrown: { error: unknown } | undefined
+      try {
+        return (await transactional.stepTx(key, epoch, seq, index, name, (tx) => {
+          try {
+            const result = fn(tx)
+            if (typeof (result as { then?: unknown } | null)?.then === 'function')
+              throw new Error(`nonchalant/durable: local step '${name}' returned a promise; its transaction cannot span an await`)
+            return result
+          } catch (e) {
+            thrown = { error: e }
+            throw e
+          }
+        })) as R
+      } catch (e) {
+        // fn's own throw is the message's fault; anything else is the store's
+        if (thrown === undefined || thrown.error !== e) inside = false
+        throw e
+      }
+    }
+
+    const ctx: DurableTx<T, unknown> = {
       restored: latest,
       step: (name, fn) => step(name, fn),
       call: (name, fn) => step(name, fn),
+      local,
       sleep: async (name, ms) => {
         const left = (await step(`${name}:deadline`, () => now() + ms, true)) - now()
         if (left <= 0) return
@@ -303,17 +413,23 @@ export function durable<T extends Json, In extends Json | DurableCall, Args>(
       await commit() // a process that returns acknowledges its last message
     } catch (e) {
       // superseded by a later activation: stop, and leave the key to it
-      if (e instanceof Fenced) return
+      if (e instanceof Fenced || superseded) return
       // a host dying outright, or disposal, is not counted as an attempt
       if (inside && maxAttempts !== Infinity && !self.signal.aborted) {
         const attempt = nextAttempt(recorded, maxAttempts)
         const error = String(e)
-        // due at once: a scheduler redelivers it where no supervisor restarts it
-        if (attempt !== undefined) await write(store.putStep(key, epoch, handling, -attempt, 'attempt', error, now()))
-        else {
-          const dead = { ...(current as Logged), error }
-          await commit(dead)
-          opts.onPoison?.(key, dead)
+        try {
+          // due at once: a scheduler redelivers it where no supervisor restarts it
+          if (attempt !== undefined) await write(store.putStep(key, epoch, handling, -attempt, 'attempt', error, now()))
+          else {
+            const dead = { ...(current as Logged), error }
+            await commit(dead)
+            opts.onPoison?.(key, dead)
+          }
+        } catch (f) {
+          // superseded while handling it: the attempt is the later activation's to count
+          if (f instanceof Fenced) return
+          throw f
         }
       }
       throw e

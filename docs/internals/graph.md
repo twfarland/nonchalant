@@ -237,6 +237,27 @@ inserts so the parent runs first, and the parent's re-run disposes the stale
 child before it can run. "effect trees" in `graph.test.ts` pins the ordering
 and the pruning, including a derive that owns effects.
 
+### Followers: ordered, not owned
+
+A binding created inside `untracked` while an effect runs is not owned by
+that effect, but it *follows* it. Its `subs` is a stub link naming the effect,
+shared by every binding that one `untracked` call creates (one object per
+call, none per binding). `enqueue` walks `subs.sub` the way it walks an owned
+child's parent, so a woken follower queues the effect ahead of itself. An
+effect queued only by that walk, and woken by nothing else, costs a flag check
+when it comes up. The stub is in no dep list, so the effect's re-runs neither prune nor
+purge its followers. Disposing a follower drops its stub, so it never pins
+the effect.
+
+This is the DOM sink's ordering guarantee: a region's binding builds its rows
+under `untracked` (a re-run must keep the rows it reuses), and the rows follow
+it. Wake order alone cannot promise that: a derive shared by the rows and read
+above the list has an older gate than the region's, so a publish reaches every
+row before the region. Following puts the region first anyway, and its re-run
+disposes a removed row's bindings before they can run. Only `binding` follows;
+a plain `effect` created under `untracked` stays fully independent.
+`packages/dom/test/render.test.ts` "a removed row" pins it with exact counts.
+
 ## Bindings: effects with a swappable body
 
 `binding(fn)` is `effect(fn)` returning the node (opaque, typed `Binding`)

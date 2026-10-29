@@ -49,6 +49,7 @@ const pages = [
   'examples/shared-cart/index.html',
   'examples/mario/index.html',
   'examples/js-framework-benchmark/index.html',
+  'examples/charts/index.html',
   'examples/7guis/counter.html',
   'examples/7guis/temperature.html',
   'examples/7guis/flight-booker.html',

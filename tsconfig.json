@@ -16,5 +16,5 @@
     "skipLibCheck": true,
     "noEmit": true
   },
-  "include": ["packages/*/src/**/*.ts", "packages/*/test/**/*.ts", "examples/**/*.ts", "site/**/*.ts", "test/**/*.ts", "scripts/**/*.ts", "bench/**/*.ts"]
+  "include": ["packages/*/src/**/*.ts", "packages/*/test/**/*.ts", "packages/*/spec/**/*.ts", "examples/**/*.ts", "site/**/*.ts", "test/**/*.ts", "scripts/**/*.ts", "bench/**/*.ts"]
 }

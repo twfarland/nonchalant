@@ -67,7 +67,7 @@ export const sessionGate = (
 
 export interface SessionOpts {
   maxBuffered: number
-  maxWatches: number | undefined
+  maxWatches: number
   heartbeatMs: number
 }
 
@@ -76,7 +76,7 @@ export function openSession(ws: WebSocket, session: Exposable, opts: SessionOpts
   // a client protocol violation (oversize payload, bad frame) must drop that
   // connection, not crash the host via an unhandled 'error' event
   ws.on('error', () => ws.terminate())
-  const stop = expose(session, wsTransport(ws, opts.maxBuffered), opts.maxWatches === undefined ? {} : { maxWatches: opts.maxWatches })
+  const stop = expose(session, wsTransport(ws, opts.maxBuffered), { maxWatches: opts.maxWatches })
   const stopBeat = opts.heartbeatMs > 0 ? heartbeat(ws, opts.heartbeatMs) : undefined
   const cleanup = (): void => {
     stopBeat?.()

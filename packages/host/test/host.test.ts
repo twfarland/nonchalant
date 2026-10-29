@@ -6,7 +6,10 @@ import { describe, it, expect, vi } from 'vitest'
 import { define, effect } from '@nonchalant/core'
 import type { Call, Cast, Definition, Proc } from '@nonchalant/core'
 import { connect, webSocketTransport } from '@nonchalant/wire'
-import { WebSocket } from 'ws'
+import { createServer, type RequestListener } from 'node:http'
+import { connect as tcpConnect } from 'node:net'
+import { networkInterfaces } from 'node:os'
+import { WebSocket, WebSocketServer } from 'ws'
 import { serve } from '../src/index.ts'
 
 const tick = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0))
@@ -369,6 +372,62 @@ describe('node host hardening', () => {
     await expect(serve(defs, { totalLookupRate: { max: 10, perMs: 10, burst: -1 } })).rejects.toThrow('totalLookupRate')
     await expect(serve(defs, { maxEntries: 0 })).rejects.toThrow('maxEntries')
     await expect(serve(defs, { maxEntries: 2.5 })).rejects.toThrow('maxEntries')
+    await expect(serve(defs, { maxWatchesPerConnection: Number.NaN })).rejects.toThrow('maxWatchesPerConnection')
+    await expect(serve(defs, { port: 65_536 })).rejects.toThrow('port')
+    await expect(serve(defs, { host: '' })).rejects.toThrow('host')
+    await expect(serve(defs, { server: createServer(), port: 4321 })).rejects.toThrow('port and host')
+    await expect(serve(defs, { server: createServer(), host: '0.0.0.0' })).rejects.toThrow('port and host')
+  })
+
+  it('with no allowedOrigins, accepts loopback pages and clients without an Origin, and refuses other sites', async () => {
+    const host = await serve<Shop>({ cart: define(cart) })
+    expect(await handshake(host.url, { origin: 'https://attacker.example' })).toBe(403)
+    expect(await handshake(host.url, { origin: 'http://localhost.attacker.example' })).toBe(403)
+    expect(await handshake(host.url, { origin: 'http://localhost:5173' })).toBe(101)
+    expect(await handshake(host.url)).toBe(101)
+    await until(() => host.sessions() === 0)
+    await host.close()
+  })
+
+  it('caps a connection at 1000 watched refs by default; the 1001st raises', async () => {
+    const host = await serve({ receipts: define(receipts) }, { lookupRate: { max: 10_000, perMs: 1_000 } })
+    const c = await rawSocket(host.url)
+    for (let i = 1; i <= 1_001; i++) c.send({ op: 'lookup', ref: `r${i}`, name: 'receipts', v: 3 })
+    await until(() => c.received.length === 1_001, 4_000)
+    const raised = c.received.filter((m) => m['op'] === 'raise')
+    expect(raised).toStrictEqual([{ op: 'raise', ref: 'r1001', error: { message: 'watch limit reached' } }])
+    c.ws.close()
+    await until(() => host.sessions() === 0)
+    await host.close()
+  }, 15000)
+
+  it('a client that resets its socket while authorize is pending does not crash the host', async () => {
+    let release = (): void => {}
+    const held = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    let calls = 0
+    const host = await serve<Shop>({ cart: define(cart) }, {
+      authorize: async () => {
+        if (++calls === 1) await held
+        return true
+      },
+    })
+    const raw = tcpConnect(host.port, '127.0.0.1')
+    raw.on('error', () => {})
+    await new Promise<void>((resolve) => raw.on('connect', resolve))
+    raw.write(
+      'GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n' +
+        'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n',
+    )
+    await until(() => calls === 1)
+    raw.resetAndDestroy()
+    await new Promise((resolve) => setTimeout(resolve, 50)) // the reset reaches the host's socket
+    release()
+    expect(await handshake(host.url)).toBe(101)
+    expect(calls).toBe(2)
+    await until(() => host.sessions() === 0)
+    await host.close()
   })
 
   it('totalLookupRate bounds lookups across every connection together', async () => {
@@ -462,6 +521,28 @@ describe('node host hardening', () => {
     await host.close()
   })
 
+  it('close disposes every process the host spawned, eviction timers and all', async () => {
+    let live = 0
+    const held: Proc<number, never, { id: number }> = async function* (self) {
+      live++
+      try {
+        yield 0
+        for await (const msg of self) yield msg
+      } finally {
+        live--
+      }
+    }
+    const host = await serve({ held: define(held, { evict: 3_600_000 }) })
+    host.registry.lookup('held', { id: 1 })
+    host.registry.lookup('held', { id: 2 })
+    const c = await rawSocket(host.url)
+    c.send({ op: 'lookup', ref: 'r1', name: 'held', args: { id: 3 }, v: 3 })
+    await until(() => c.received.length === 1 && live === 3)
+    await host.close()
+    await until(() => live === 0)
+    expect(live).toBe(0)
+  })
+
   it('answers 404 for anything but GET /schema (with or without a query) and for upgrades off the socket path', async () => {
     const host = await serve<Shop>({ cart: define(cart) }, { path: '/ws' })
     const http = `http://127.0.0.1:${host.port}`
@@ -552,4 +633,145 @@ describe('node host hardening', () => {
     await until(() => scoped.sessions() === 0)
     await scoped.close()
   }, 15000)
+})
+
+// ---------- binding, and sharing the app's server ----------
+
+const lanAddress = (): string | undefined =>
+  Object.values(networkInterfaces()).flat().find((i) => i !== undefined && i.family === 'IPv4' && !i.internal)?.address
+
+const reachable = (address: string, port: number): Promise<boolean> =>
+  new Promise((resolve) => {
+    const socket = tcpConnect(port, address)
+    socket.on('connect', () => {
+      socket.destroy()
+      resolve(true)
+    })
+    socket.on('error', () => resolve(false))
+  })
+
+describe('binding', () => {
+  it('listens on loopback only by default, and url names the bound address', async () => {
+    const host = await serve<Shop>({ cart: define(cart) }, { path: '/ws' })
+    expect(host.url).toBe(`ws://127.0.0.1:${host.port}/ws`)
+    expect(await reachable('127.0.0.1', host.port)).toBe(true)
+    const lan = lanAddress()
+    if (lan !== undefined) expect(await reachable(lan, host.port)).toBe(false)
+    await host.close()
+  })
+
+  it('listens on every interface when host says so, and url reports it', async () => {
+    const host = await serve<Shop>({ cart: define(cart) }, { host: '0.0.0.0' })
+    expect(host.url).toBe(`ws://0.0.0.0:${host.port}/`)
+    const lan = lanAddress()
+    if (lan !== undefined) expect(await reachable(lan, host.port)).toBe(true)
+    expect(await handshake(`ws://127.0.0.1:${host.port}/`)).toBe(101)
+    await until(() => host.sessions() === 0)
+    await host.close()
+  })
+
+  it('a hostname binds to the address it resolves to, bracketed in url when IPv6', async () => {
+    const host = await serve<Shop>({ cart: define(cart) }, { host: 'localhost' })
+    expect(['ws://127.0.0.1:', 'ws://[::1]:'].map((prefix) => `${prefix}${host.port}/`)).toContain(host.url)
+    expect(await handshake(host.url)).toBe(101)
+    await until(() => host.sessions() === 0)
+    await host.close()
+  })
+
+  it('rejects when the port is taken instead of crashing', async () => {
+    const first = await serve<Shop>({ cart: define(cart) })
+    await expect(serve<Shop>({ cart: define(cart) }, { port: first.port })).rejects.toThrow('EADDRINUSE')
+    await first.close()
+  })
+})
+
+describe('sharing an app server', () => {
+  const listening = async (server: ReturnType<typeof createServer>): Promise<number> => {
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const address = server.address()
+    if (address === null || typeof address === 'string') throw new Error('not bound')
+    return address.port
+  }
+
+  it('serves its socket path and /schema beside the app, which keeps every other request and upgrade', async () => {
+    const appHandler: RequestListener = (_req, res) => res.end('app')
+    const app = createServer(appHandler)
+    const appSockets = new WebSocketServer({ noServer: true })
+    const appSaw: string[] = []
+    app.on('upgrade', (request, socket, head) => {
+      const pathname = new URL(request.url ?? '/', 'http://localhost').pathname
+      appSaw.push(pathname)
+      if (pathname !== '/live') {
+        socket.end('HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n')
+        return
+      }
+      appSockets.handleUpgrade(request, socket, head, (ws) => ws.close())
+    })
+    const port = await listening(app)
+    const http = `http://127.0.0.1:${port}`
+    const token = { authorization: 'Bearer t' }
+
+    const host = await serve<Shop>({ cart: define(cart) }, {
+      server: app,
+      path: '/ws',
+      allowedOrigins: ['https://shop.example'],
+      authorize: (request) => request.headers.authorization === 'Bearer t',
+    })
+    expect(host.port).toBe(port)
+    expect(host.url).toBe(`ws://127.0.0.1:${port}/ws`)
+
+    expect(await (await fetch(`${http}/`)).text()).toBe('app')
+    expect(await (await fetch(`${http}/schema`, { method: 'POST' })).text()).toBe('app')
+    expect((await fetch(`${http}/schema`)).status).toBe(401)
+    expect(await (await fetch(`${http}/schema`, { headers: token })).json()).toStrictEqual({ protocol: 3, names: ['cart'] })
+
+    expect(await handshake(host.url, { origin: 'https://attacker.example', ...token })).toBe(403)
+    expect(await handshake(host.url, { origin: 'https://shop.example' })).toBe(401)
+    expect(await handshake(host.url, { origin: 'https://shop.example', ...token })).toBe(101)
+    expect(await handshake(`ws://127.0.0.1:${port}/live`)).toBe(101)
+    expect(appSaw).toStrictEqual(['/live'])
+    await until(() => host.sessions() === 0)
+
+    await host.close()
+    expect(app.listening).toBe(true)
+    expect(app.listeners('request')).toStrictEqual([appHandler])
+    expect(app.listenerCount('upgrade')).toBe(1)
+    expect(await (await fetch(`${http}/schema`, { headers: token })).text()).toBe('app')
+    expect(await handshake(host.url, { origin: 'https://shop.example', ...token })).toBe(404) // the app's answer now
+    expect(await handshake(`ws://127.0.0.1:${port}/live`)).toBe(101)
+    expect(appSaw).toStrictEqual(['/live', '/ws', '/live'])
+    appSockets.close()
+    await new Promise<void>((resolve) => app.close(() => resolve()))
+  }, 15000)
+
+  it('on a server with no handlers of its own, answers 404 off its routes, and reads the port once the app binds', async () => {
+    const app = createServer()
+    const host = await serve<Shop>({ cart: define(cart) }, { server: app, path: '/ws' })
+    expect(() => host.port).toThrow('not listening')
+    const port = await listening(app)
+    expect(host.url).toBe(`ws://127.0.0.1:${port}/ws`)
+    expect((await fetch(`http://127.0.0.1:${port}/`)).status).toBe(404)
+    expect((await fetch(`http://127.0.0.1:${port}/schema`)).status).toBe(200)
+    expect(await handshake(`ws://127.0.0.1:${port}/elsewhere`)).toBe(404)
+    expect(await handshake(host.url)).toBe(101)
+    await until(() => host.sessions() === 0)
+    await host.close()
+    expect(app.listenerCount('request')).toBe(0)
+    expect(app.listenerCount('upgrade')).toBe(0)
+    await new Promise<void>((resolve) => app.close(() => resolve()))
+  })
+
+  it('close ends the sessions it served and leaves the app server listening', async () => {
+    const app = createServer((_req, res) => res.end('app'))
+    const port = await listening(app)
+    const host = await serve<Shop>({ cart: define(cart) }, { server: app })
+    const c = await rawSocket(host.url)
+    const closed = new Promise<void>((resolve) => c.ws.on('close', () => resolve()))
+    await until(() => host.sessions() === 1)
+    await host.close()
+    await closed
+    expect(host.sessions()).toBe(0)
+    expect(await (await fetch(`http://127.0.0.1:${port}/`)).text()).toBe('app')
+    await new Promise<void>((resolve) => app.close(() => resolve()))
+  })
 })

@@ -85,6 +85,8 @@ Step forms:
 { "expect": "raise", "ref": "...", "id": n }  // a raise rejecting call n (error.id === n)
 { "expect": "raise", "ref": "..." }           // a process-level raise (error has no id)
 { "unordered": [ <expect step>, ... ] }       // the next N messages match these, in any order
+{ "close": true }                             // the transport closes; later steps arrive on a
+                                              // new connection to the same host
 ```
 
 Ordering is per-ref FIFO. Yields assert resulting state, not patch bytes,
@@ -95,6 +97,14 @@ additionally asserts that property: the patch must reconstruct `state` when
 applied to nothing. After the last step, no further message may arrive; a
 `recv` that must produce nothing is followed directly by the next expectation,
 so a stray message fails it.
+
+A `close` step comes only when nothing is in flight: every message the steps
+before it caused has arrived. The host then treats the connection as gone, and
+the next `recv` is the first message of a new one to the same host and
+registry. Hosts that open a session per connection (as `@nonchalant/host`
+does) run the remaining steps on a fresh session; the reference test rig
+partitions and heals one in-memory link, which a host must not be able to tell
+apart.
 
 ## Rules the vectors pin down
 
@@ -120,6 +130,13 @@ These are part of the contract (docs/PROTOCOL.md states them in prose):
 - **`done` is terminal** for the ref: no further messages arrive for it; a
   later lookup on the same ref starts a new watch (`session-done.json`). A
   process-level raise ends the watch the same way (`session-crash.json`).
+- **Reconnect.** A transport close releases every watch of that connection, as
+  if each ref had sent `exit`, and nothing else: the processes stay as the
+  registry keeps them. On the new connection an old ref is unwatched until its
+  lookup (a cast to it is dropped, a call raises with its id), and the lookup
+  answers with a full snapshot of the state the process kept
+  (`session-reconnect.json`). A process that ended while the client was away
+  is gone; the lookup reaches a fresh one (`session-reconnect-ended.json`).
 - **Two refs, one process** are two independent watches; cross-ref order is
   unspecified (`session-two-refs.json`).
 - **Replies are not ordered against yields.** A call's reply may arrive before
@@ -130,3 +147,12 @@ These are part of the contract (docs/PROTOCOL.md states them in prose):
 - **Message size** is a host limit, not a protocol constant. The reference
   Node host accepts up to 1 MiB per client message by default and closes the
   connection with WebSocket code 1009 above it.
+
+## The session model
+
+`quint/wire.qnt` models a whole session, client and host together, across
+drops, crashes, and reconnects; `quint/README.md` says what it checks and how
+its committed traces replay against the reference implementation. Its host
+half is what `session-reconnect.json` and `session-reconnect-ended.json` pin;
+the rest (the client's cast queue, stale flags, and pending calls) is client
+behaviour a host cannot certify, so it stays in the model and its replay.

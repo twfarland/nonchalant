@@ -1,0 +1,443 @@
+// Replays the model's traces (spec/traces/, written by spec/traces.ts from
+// spec/durable.qnt) through the real durable() over memoryStore, and after
+// every step compares what the code did with what the model says it does: the
+// store's epoch, log, cursor, snapshot, step table, answer, dead letters and
+// wake time; which activations are live and how the ended ones ended; every
+// caller's outcome; and how many times each effect ran.
+//
+// The model's actions map onto the code one to one. A host is a slot holding
+// one spawned activation; `crash` disposes it. The store wrapper holds each
+// effect's record between `runEffect` (fn ran) and `recordStep` (the write
+// goes on), so a crash can land between them. The process under test waits at
+// a gate before each step and after its last, so the trace decides when it
+// steps, replies, asks for its next message, or throws.
+//
+// The `tx-` traces come from durable_tx.qnt (M2). There step 0 is `d.local`
+// over memoryTxStore, whose transaction also bumps a per-message row (the
+// model's `localWrites`), and step 1 is a `d.call` to a real durable
+// receiver under the step's callId; its journal and answers are the model's
+// `rxJournaled` and `rxAnswered`.
+
+import { describe, it, expect } from 'vitest'
+import { readdirSync, readFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { spawn } from '@nonchalant/core'
+import type { Call, Cast, Json, Proc, Process } from '@nonchalant/core'
+import { durable, memoryStore, memoryTxStore, scheduler, Fenced, type DurableProc, type DurableTxProc, type MemoryTx, type MemoryTxStore, type Scheduler, type Store, type TransactionalStore } from '../src/index.ts'
+import { settle } from './rig.ts'
+
+// ---------- the model's sizes ----------
+
+const KEY = 'k'
+const CALL_ID = 'c'
+const STEPS = 2
+const MAX_ATTEMPTS = 2
+const R = 3 // redeliverAfter
+const LEASE = 2
+const NONE = -1
+
+type Host = 'h1' | 'h2'
+const HOSTS: readonly Host[] = ['h1', 'h2']
+const hostOf = (sch: string): Host => (sch === 's1' ? 'h1' : 'h2')
+
+// ---------- the trace format (spec/traces.ts) ----------
+
+type ModelStore = { epoch: number; appended: number; cursor: number; snapshot: number[]; msgs: number[]; steps: number[][]; answer: number; dead: number[]; wake: number }
+type ModelAct = { live: boolean; id: number; epoch: number; handling: number; stage: string; idx: number; inflight: boolean; replies: number[]; outcome: string; newest: boolean; broken: boolean }
+type ModelCall = { act: number; st: string; value: number }
+type ModelTx = { writes: number[][]; journaled: number[][]; answered: number[] }
+type State = { store: ModelStore; h1: ModelAct; h2: ModelAct; calls: ModelCall[]; runs: number[][]; now: number; drainFor: number; tx?: ModelTx }
+type Row = Partial<State> & { a: string; p: Record<string, string | number | boolean> }
+
+const here = dirname(fileURLToPath(import.meta.url))
+const dir = join(here, '..', 'spec', 'traces')
+const files = readdirSync(dir).filter((f) => f.endsWith('.json')).sort()
+
+// ---------- the process under test ----------
+
+type Msg = Cast<{ type: 'cast'; m: number }> | Call<{ type: 'call'; m: number; callId: string }, number>
+type Command = { do: 'go' } | { do: 'throw inside' } | { do: 'reply'; value: number } | { do: 'next' }
+type Note = Call<{ type: 'note'; callId: string }, number>
+
+/** One activation's side of the handshake with the driver. */
+class Gate {
+  newest = false
+  took: number | undefined
+  private waiter: { resolve: (c: Command) => void; reject: (e: unknown) => void } | undefined
+
+  get open(): boolean {
+    return this.waiter !== undefined
+  }
+
+  wait(signal: AbortSignal): Promise<Command> {
+    return new Promise((resolve, reject) => {
+      if (signal.aborted) return reject(signal.reason)
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+      this.waiter = { resolve, reject }
+    })
+  }
+
+  send(cmd: Command | 'throw'): void {
+    const w = this.waiter
+    if (w === undefined) throw new Error('the process is not at a gate')
+    this.waiter = undefined
+    if (cmd === 'throw') w.reject(new Error('boom'))
+    else w.resolve(cmd)
+  }
+}
+
+type Args = { host: Host; id: number }
+
+/** Without a receiver, every step is a plain step; with one, step 0 is local and step 1 calls it. */
+const proc = (gates: Map<number, Gate>, ran: string[], rx: Process<number | undefined, Note> | undefined): DurableTxProc<number[], Msg, Args, MemoryTx> =>
+  async function* (self, { id }, d) {
+    const gate = gates.get(id)!
+    let s: number[] = d.restored ?? []
+    yield s
+    const inbox = (gate.newest ? self.latest() : self)[Symbol.asyncIterator]()
+    for (;;) {
+      const r = await inbox.next()
+      if (r.done === true) return
+      const msg = r.value
+      gate.took = msg.m
+      for (let i = 0; i < STEPS; i++) {
+        const cmd = await gate.wait(self.signal)
+        if (rx === undefined) await d.step(`s${i}`, (key) => (ran.push(key), i))
+        else if (i === 0) await d.local('s0', () => {
+          if (cmd.do === 'throw inside') throw new Error('boom')
+          return 0
+        })
+        else await d.call('s1', (callId) => (ran.push(callId), rx.call({ type: 'note', callId })))
+      }
+      for (;;) {
+        const cmd = await gate.wait(self.signal)
+        if (cmd.do === 'next') break
+        if (cmd.do === 'reply' && msg.type === 'call') msg.reply(cmd.value)
+      }
+      s = [...s, msg.m]
+      yield s
+    }
+  }
+
+// ---------- the store, with effect records held ----------
+
+interface Faulty extends TransactionalStore<MemoryTx> {
+  /** The last epoch handed out, the last seq appended, and the last commit that landed. */
+  seen: { epoch: number; appended: number; cursor: number; snapshot: Json | undefined }
+  /** An effect record is waiting for `recordStep`, under this epoch. */
+  holding(epoch: number): boolean
+  release(epoch: number): void
+  /** The host died: its held record fails, and any later write under its epoch is counted. */
+  kill(epoch: number): void
+  zombies(): number
+}
+
+/** Each local step's transaction also bumps its message's row in 'writes', and reports the run. */
+function faulty(inner: MemoryTxStore, ranLocal: (key: string) => void): Faulty {
+  const held = new Map<number, { go: () => void; fail: (e: unknown) => void }>()
+  const dead = new Set<number>()
+  let zombies = 0
+  const seen: Faulty['seen'] = { epoch: 0, appended: 0, cursor: 0, snapshot: undefined }
+  const guard = (epoch: number): void => {
+    if (!dead.has(epoch)) return
+    zombies++
+    throw new Error('a write from a host that died')
+  }
+  return {
+    seen,
+    holding: (epoch) => held.has(epoch),
+    release: (epoch) => {
+      const h = held.get(epoch)
+      held.delete(epoch)
+      h?.go()
+    },
+    kill: (epoch) => {
+      dead.add(epoch)
+      held.get(epoch)?.fail(new Error('host died'))
+      held.delete(epoch)
+    },
+    zombies: () => zombies,
+    load: async (key) => {
+      const loaded = await inner.load(key)
+      seen.epoch = loaded.epoch
+      return loaded
+    },
+    append: async (key, epoch, msg, callId, wakeAt) => {
+      guard(epoch)
+      const seq = await inner.append(key, epoch, msg, callId, wakeAt)
+      seen.appended = seq
+      return seq
+    },
+    pending: (key, cursor) => inner.pending(key, cursor),
+    putStep: async (key, epoch, seq, index, name, result, wakeAt) => {
+      guard(epoch)
+      if (index >= 0) await new Promise<void>((go, fail) => held.set(epoch, { go, fail }))
+      return inner.putStep(key, epoch, seq, index, name, result, wakeAt)
+    },
+    steps: (key, seq) => inner.steps(key, seq),
+    stepTx: async (key, epoch, seq, index, name, fn) => {
+      guard(epoch)
+      return inner.stepTx(key, epoch, seq, index, name, (tx) => {
+        const result = fn(tx)
+        tx.set('writes', String(seq), ((tx.get('writes', String(seq)) as number | undefined) ?? 0) + 1)
+        ranLocal(`${key}#${seq}#${index}`)
+        return result
+      })
+    },
+    commit: async (key, epoch, c) => {
+      guard(epoch)
+      await inner.commit(key, epoch, c)
+      seen.cursor = c.cursor
+      seen.snapshot = c.snapshot
+    },
+    result: (key, callId) => inner.result(key, callId),
+    due: (now, until, limit) => inner.due(now, until, limit),
+  }
+}
+
+// ---------- one trace ----------
+
+type Ended = 'crashed' | 'fenced' | 'crashedFenced'
+
+const receiver: DurableProc<number, Note, void> = async function* (self, _args, d) {
+  let n = d.restored ?? 0
+  yield n
+  for await (const msg of self) {
+    n++
+    msg.reply(n)
+    yield n
+  }
+}
+
+/** The receiver of a tx trace, on a store of its own that counts what it journals per sender seq. */
+function receiving(): { rx: Process<number | undefined, Note>; journaled: Map<number, number>; store: Store } {
+  const rxInner = memoryStore()
+  const journaled = new Map<number, number>()
+  const store: Store = {
+    ...rxInner,
+    append: (key, epoch, msg, callId, wakeAt) => {
+      const seq = Number(callId?.split('#')[1])
+      journaled.set(seq, (journaled.get(seq) ?? 0) + 1)
+      return rxInner.append(key, epoch, msg, callId, wakeAt)
+    },
+  }
+  return { rx: spawn(durable(receiver, { store, key: () => 'rx' }), undefined), journaled, store }
+}
+
+async function replay(rows: Row[], where: string, withTx: boolean): Promise<void> {
+  let clock = 0
+  const inner = memoryTxStore(() => clock)
+  const ran: string[] = []
+  const store = faulty(inner, (key) => ran.push(key))
+  const gates = new Map<number, Gate>()
+  const rcv = withTx ? receiving() : undefined
+  const run = durable(proc(gates, ran, rcv?.rx), { store, key: () => KEY, now: () => clock, maxAttempts: MAX_ATTEMPTS, redeliverAfter: R })
+  const ended = new Map<number, Ended>()
+
+  // an activation that ends records how: returning is a fence, throwing a crash
+  const hosted: Proc<number[], Msg, Args> = async function* (self, args) {
+    try {
+      yield* run(self, args)
+      if (!ended.has(args.id)) ended.set(args.id, 'fenced')
+    } catch (e) {
+      if (!ended.has(args.id)) ended.set(args.id, e instanceof Fenced ? 'crashedFenced' : 'crashed')
+      throw e
+    }
+  }
+
+  const slots: Record<Host, { id: number; p: Process<number[] | undefined, Msg> } | undefined> = { h1: undefined, h2: undefined }
+  let spawned = 0
+  const activate = (h: Host, newest: boolean): void => {
+    const id = ++spawned
+    const gate = new Gate()
+    gate.newest = newest
+    gates.set(id, gate)
+    slots[h] = { id, p: spawn(hosted, { host: h, id }) }
+  }
+  const live = (h: Host): boolean => slots[h] !== undefined && !ended.has(slots[h]!.id)
+
+  const callers: ModelCall[] = []
+  // whether the model's due activates on that host this step
+  const wakeAllowed: Record<Host, boolean> = { h1: false, h2: false }
+  const schedulers: Record<string, Scheduler> = Object.fromEntries(['s1', 's2'].map((s) => [s, scheduler({
+    store,
+    wake: () => {
+      const h = hostOf(s)
+      if (!live(h) && wakeAllowed[h]) activate(h, gates.get(-1)?.newest ?? false)
+    },
+    interval: 1e9,
+    lease: LEASE,
+    now: () => clock,
+    onError: (e) => {
+      throw e
+    },
+  })]))
+
+  let expected = rows[0] as State
+  await settle()
+
+  for (const [n, row] of rows.entries()) {
+    const prev = expected
+    expected = { ...prev, ...row } as State
+    const at = `${where} step ${n} ${row.a} ${JSON.stringify(row.p)}`
+    const h = row.p['h'] as Host
+    const act = (host: Host): ModelAct => prev[host]
+    const gate = (host: Host): Gate => gates.get(slots[host]!.id)!
+
+    switch (row.a) {
+      case 'init':
+      case 'initFixed':
+      case 'step': // goQuiet: the drain begins; nothing happens in the world
+      case 'stepAll':
+        break
+      case 'load':
+        activate(h, row.p['newest'] as boolean)
+        break
+      case 'sendCast':
+        slots[h]!.p.cast({ type: 'cast', m: row.p['m'] as number })
+        break
+      case 'sendCall': {
+        const k = callers.length
+        callers.push({ act: expected.calls[k]!.act, st: 'waiting', value: NONE })
+        slots[h]!.p.call({ type: 'call', m: 2, callId: CALL_ID }).then(
+          (v) => (callers[k] = { ...callers[k]!, st: 'answered', value: v }),
+          () => (callers[k] = { ...callers[k]!, st: 'rejected' }),
+        )
+        break
+      }
+      case 'recallStep':
+      case 'runEffect':
+      case 'runEffectTx':
+      case 'stepTx':
+        gate(h).send({ do: 'go' })
+        break
+      case 'txThrow':
+        gate(h).send({ do: 'throw inside' })
+        break
+      case 'recordStep':
+        store.release(act(h).epoch)
+        break
+      case 'reply':
+        gate(h).send({ do: 'reply', value: expected[h].replies.at(-1)! })
+        break
+      case 'askNext':
+        gate(h).send({ do: 'next' })
+        break
+      case 'userThrow':
+        gate(h).send('throw')
+        break
+      case 'crash':
+        ended.set(slots[h]!.id, 'crashed')
+        store.kill(act(h).epoch)
+        slots[h]!.p[Symbol.dispose]()
+        break
+      case 'tick':
+        clock++
+        break
+      case 'due': {
+        const host = hostOf(row.p['sch'] as string)
+        wakeAllowed[host] = expected[host].id !== prev[host].id
+        gates.set(-1, Object.assign(new Gate(), { newest: row.p['newest'] as boolean }))
+        await schedulers[row.p['sch'] as string]!.tick()
+        wakeAllowed[host] = false
+        break
+      }
+      default:
+        throw new Error(`${at}: no mapping for this action`)
+    }
+    await settle()
+    expect(clock, at).toBe(expected.now)
+    await compare(expected, at)
+  }
+
+  for (const h of HOSTS) slots[h]?.p[Symbol.dispose]()
+  for (const s of Object.values(schedulers)) s[Symbol.dispose]()
+  rcv?.rx[Symbol.dispose]()
+  await settle()
+  expect(store.zombies(), `${where}: writes from dead hosts`).toBe(0)
+
+  async function compare(model: State, at: string): Promise<void> {
+    const m = model.store
+    const pending = await inner.pending(KEY, store.seen.cursor)
+    const steps: number[][] = []
+    for (const { seq } of pending) for (const r of await inner.steps(KEY, seq)) steps.push([seq, r.index])
+    expect({
+      epoch: store.seen.epoch,
+      appended: store.seen.appended,
+      cursor: store.seen.cursor,
+      snapshot: store.seen.snapshot ?? [],
+      pending: pending.map((l) => [l.seq, (l.msg as { m: number }).m]),
+      steps: steps.sort((a, b) => a[0]! - b[0]! || a[1]! - b[1]!),
+      answer: (await inner.result(KEY, CALL_ID)) ?? NONE,
+      dead: inner.dead(KEY).map((d) => d.seq).sort(),
+      wake: inner.wake(KEY) ?? NONE,
+    }, `${at}: the store`).toStrictEqual({
+      epoch: m.epoch,
+      appended: m.appended,
+      cursor: m.cursor,
+      snapshot: m.snapshot,
+      pending: m.msgs.map((msg, i) => [i + 1, msg]).filter(([seq]) => seq! > m.cursor),
+      steps: m.steps.filter(([seq]) => seq! > m.cursor),
+      answer: m.answer,
+      dead: m.dead,
+      wake: m.wake,
+    })
+
+    for (const h of HOSTS) {
+      const a = model[h]
+      const slot = slots[h]
+      const observed = {
+        live: live(h),
+        outcome: slot === undefined || live(h) ? '' : ended.get(slot.id),
+        // where a live activation is: holding an effect's record, at a gate inside a message, or waiting for one
+        stage: !live(h) ? 'ended' : store.holding(a.epoch) || gates.get(slot!.id)!.open ? 'handling' : 'waiting',
+        inflight: live(h) && store.holding(a.epoch),
+        took: live(h) && a.stage === 'handling' ? gates.get(slot!.id)!.took : undefined,
+      }
+      expect(observed, `${at}: ${h}`).toStrictEqual({
+        live: a.live,
+        outcome: a.outcome,
+        stage: a.stage,
+        inflight: a.inflight,
+        took: a.live && a.stage === 'handling' ? m.msgs[a.handling - 1] : undefined,
+      })
+    }
+
+    expect(callers, `${at}: callers`).toStrictEqual(model.calls.slice(0, callers.length))
+    expect(model.calls.slice(callers.length).every((c) => c.st === 'unsent'), `${at}: unsent callers`).toBe(true)
+
+    const runs = new Map<string, number>()
+    for (const key of ran) {
+      const [, seq, index] = key.split('#')
+      runs.set(`${seq},${index}`, (runs.get(`${seq},${index}`) ?? 0) + 1)
+    }
+    if (model.tx !== undefined) {
+      const answered: number[] = []
+      for (let seq = 1; seq <= 4; seq++) if ((await rcv!.store.result('rx', `${KEY}#${seq}#1`)) !== undefined) answered.push(seq)
+      expect({
+        writes: [...inner.table('writes')].map(([seq, n]) => [Number(seq), 0, n as number]).sort((a, b) => a[0]! - b[0]!),
+        journaled: [...rcv!.journaled].map(([seq, n]) => [seq, n]).sort((a, b) => a[0]! - b[0]!),
+        answered,
+      }, `${at}: local writes and the receiver`).toStrictEqual(model.tx)
+    }
+
+    expect([...runs].sort(), `${at}: effect runs`).toStrictEqual(model.runs.map(([seq, idx, count]) => [`${seq},${idx}`, count]).sort())
+  }
+}
+
+// ---------- the traces ----------
+
+describe('the model’s traces, replayed through durable()', () => {
+  for (const file of files) {
+    const { traces } = JSON.parse(readFileSync(join(dir, file), 'utf8')) as { traces: Row[][] }
+    it(`${file}: every step lands where the model says (${traces.length} traces)`, async () => {
+      for (const [i, rows] of traces.entries()) await replay(rows, `${file}#${i}`, file.startsWith('tx-'))
+    })
+  }
+
+  it('there are traces to replay, of both models', () => {
+    expect(files.filter((f) => !f.startsWith('tx-')).length).toBeGreaterThan(0)
+    expect(files.filter((f) => f.startsWith('tx-')).length).toBeGreaterThan(0)
+  })
+})

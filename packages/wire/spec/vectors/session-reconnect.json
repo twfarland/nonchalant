@@ -1,0 +1,20 @@
+{
+  "description": "a transport close releases every watch of the session but not the process; on the new connection an old ref is unwatched until its re-lookup, which answers with a full snapshot of the state the process kept",
+  "steps": [
+    { "recv": { "op": "lookup", "ref": "r1", "name": "counter", "v": 3, "args": { "start": 1 } } },
+    { "expect": "yield", "ref": "r1", "state": { "n": 1 }, "full": true },
+    { "recv": { "op": "cast", "ref": "r1", "msg": { "type": "add", "n": 2 } } },
+    { "expect": "yield", "ref": "r1", "state": { "n": 3 } },
+    { "close": true },
+    { "recv": { "op": "cast", "ref": "r1", "msg": { "type": "add", "n": 100 } } },
+    { "recv": { "op": "call", "ref": "r1", "id": 1, "msg": { "type": "get" } } },
+    { "expect": "raise", "ref": "r1", "id": 1 },
+    { "recv": { "op": "lookup", "ref": "r1", "name": "counter", "v": 3, "args": { "start": 1 } } },
+    { "expect": "yield", "ref": "r1", "state": { "n": 3 }, "full": true },
+    { "recv": { "op": "cast", "ref": "r1", "msg": { "type": "add", "n": 4 } } },
+    { "expect": "yield", "ref": "r1", "state": { "n": 7 } },
+    { "recv": { "op": "call", "ref": "r1", "id": 2, "msg": { "type": "get" } } },
+    { "expect": { "op": "reply", "ref": "r1", "id": 2, "value": { "n": 7 } } },
+    { "recv": { "op": "exit", "ref": "r1" } }
+  ]
+}

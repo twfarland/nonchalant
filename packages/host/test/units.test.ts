@@ -5,9 +5,10 @@
 import { describe, it, expect } from 'vitest'
 import type { IncomingMessage } from 'node:http'
 import type { Exposable } from '@nonchalant/wire'
-import { checkRate, resolveLimits } from '../src/options.ts'
+import type { Server } from 'node:http'
+import { checkRate, resolveBind, resolveLimits } from '../src/options.ts'
 import { clientKey, isFull, keyedBuckets, refilled, take, type Bucket } from '../src/rate.ts'
-import { originAllowed, refusal, screenUpgrade } from '../src/http.ts'
+import { loopbackOrigin, originAllowed, refusal, screenUpgrade, wsUrl } from '../src/http.ts'
 import { sessionGate } from '../src/session.ts'
 
 // ---------- options ----------
@@ -16,7 +17,7 @@ describe('resolveLimits', () => {
   it('fills every default when given nothing', () => {
     expect(resolveLimits(undefined)).toStrictEqual({
       heartbeatMs: 30_000,
-      maxWatches: undefined,
+      maxWatches: 1_000,
       lookupRate: { max: 100, perMs: 10_000, burst: 500 },
       totalRate: { max: 1_000, perMs: 1_000, burst: 10_000 },
       maxBuffered: 8 << 20,
@@ -32,6 +33,7 @@ describe('resolveLimits', () => {
     expect(limits.lookupRate).toBe(lookupRate)
     expect(limits.maxBuffered).toBe(1)
     expect(limits.maxEntries).toBe(Infinity)
+    expect(resolveLimits({ maxWatchesPerConnection: Infinity }).maxWatches).toBe(Infinity)
   })
 
   const refusals: [name: string, opts: Parameters<typeof resolveLimits>[0], names: string][] = [
@@ -40,6 +42,7 @@ describe('resolveLimits', () => {
     ['infinite heartbeat', { heartbeatMs: Infinity }, 'heartbeatMs'],
     ['fractional watch cap', { maxWatchesPerConnection: 1.5 }, 'maxWatchesPerConnection'],
     ['negative watch cap', { maxWatchesPerConnection: -1 }, 'maxWatchesPerConnection'],
+    ['NaN watch cap', { maxWatchesPerConnection: Number.NaN }, 'maxWatchesPerConnection'],
     ['zero rate window', { lookupRate: { max: 1, perMs: 0 } }, 'lookupRate'],
     ['fractional total burst', { totalLookupRate: { max: 1, perMs: 1, burst: 0.5 } }, 'totalLookupRate'],
     ['zero buffer', { maxBufferedBytes: 0 }, 'maxBufferedBytes'],
@@ -75,6 +78,36 @@ describe('checkRate', () => {
       expect(() => checkRate('someRate', rate)).toThrow(
         'nonchalant/host: someRate needs non-negative integer max and burst and a positive perMs',
       )
+    })
+})
+
+describe('resolveBind', () => {
+  const server = {} as Server
+
+  it('listens on loopback and an ephemeral port by default', () => {
+    expect(resolveBind(undefined)).toStrictEqual({ kind: 'own', port: 0, host: '127.0.0.1' })
+  })
+
+  it('passes an explicit port and host through', () => {
+    expect(resolveBind({ port: 4321, host: '::' })).toStrictEqual({ kind: 'own', port: 4321, host: '::' })
+  })
+
+  it('shares a given server', () => {
+    expect(resolveBind({ server })).toStrictEqual({ kind: 'shared', server })
+  })
+
+  const refusals: [name: string, opts: Parameters<typeof resolveBind>[0], message: string][] = [
+    ['a port alongside a server', { server, port: 80 }, 'port and host belong to the server'],
+    ['a host alongside a server', { server, host: '0.0.0.0' }, 'port and host belong to the server'],
+    ['a negative port', { port: -1 }, 'port must be an integer'],
+    ['a port past 65535', { port: 65_536 }, 'port must be an integer'],
+    ['a fractional port', { port: 80.5 }, 'port must be an integer'],
+    ['an empty host', { host: '' }, 'host must be a non-empty'],
+    ['a blank host', { host: '  ' }, 'host must be a non-empty'],
+  ]
+  for (const [name, opts, message] of refusals)
+    it(`refuses ${name}`, () => {
+      expect(() => resolveBind(opts)).toThrow(`nonchalant/host: ${message}`)
     })
 })
 
@@ -195,10 +228,37 @@ describe('keyedBuckets', () => {
 const request = (url: string, origin?: string): IncomingMessage =>
   ({ url, headers: origin === undefined ? {} : { origin } }) as unknown as IncomingMessage
 
+describe('loopbackOrigin', () => {
+  it.each([
+    ['http://localhost:5173', true],
+    ['https://localhost', true],
+    ['http://127.0.0.1:4321', true],
+    ['http://127.8.9.10', true],
+    ['http://[::1]:8080', true],
+    ['http://localhost.attacker.example', false],
+    ['http://127.0.0.1.attacker.example', false],
+    ['https://app.example', false],
+    ['file://localhost/x', false],
+    ['null', false],
+  ] as const)('%s is %s', (origin, loopback) => {
+    expect(loopbackOrigin(origin)).toBe(loopback)
+  })
+})
+
+describe('wsUrl', () => {
+  it('writes an IPv4 address as is and brackets an IPv6 one', () => {
+    expect(wsUrl({ address: '127.0.0.1', family: 'IPv4', port: 80 }, '/ws')).toBe('ws://127.0.0.1:80/ws')
+    expect(wsUrl({ address: '::1', family: 'IPv6', port: 81 }, '/')).toBe('ws://[::1]:81/')
+    expect(wsUrl({ address: '::', family: 'IPv6', port: 82 }, '/')).toBe('ws://[::]:82/')
+  })
+})
+
 describe('originAllowed', () => {
   const req = request('/')
-  it('with no policy allows every origin, even none', async () => {
+  it('with no policy allows loopback origins and clients that send none, and refuses every other site', async () => {
     expect(await originAllowed(undefined, undefined, req)).toBe(true)
+    expect(await originAllowed(undefined, 'http://localhost:5173', req)).toBe(true)
+    expect(await originAllowed(undefined, 'https://attacker.example', req)).toBe(false)
   })
   it('with a list allows exactly the listed origins and never a missing one', async () => {
     expect(await originAllowed(['https://a.example'], 'https://a.example', req)).toBe(true)

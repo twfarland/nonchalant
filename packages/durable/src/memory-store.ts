@@ -1,10 +1,10 @@
-// The reference adapter: everything in two Maps. It loses its contents with the
-// process and keeps the semantics exactly, which is what makes it the test rig
-// — the crash-consistency property runs against this.
+// The reference adapters: everything in Maps. They lose their contents with the
+// process and keep the semantics exactly, which is what makes them the test rig
+// — the crash-consistency property runs against these.
 
 import type { Json } from '@nonchalant/core'
 import { Fenced } from './store.ts'
-import type { DeadLetter, Loaded, Logged, StepRecord, Store } from './store.ts'
+import type { DeadLetter, Loaded, Logged, StepRecord, Store, TransactionalStore } from './store.ts'
 
 interface Entry {
   snapshot: Json | undefined
@@ -23,6 +23,8 @@ export interface MemoryStore extends Store {
   keys(): number
   /** The messages this key gave up on, oldest first. */
   dead(key: string): DeadLetter[]
+  /** When this key next comes due, or undefined if it has no wake time — for tests that compare it. */
+  wake(key: string): number | undefined
   /** Forget answers committed before `before` (by this store's clock): the retention window a real adapter runs as a TTL. */
   prune(before: number): void
 }
@@ -43,6 +45,10 @@ export const retained = <A>(results: ReadonlyMap<string, readonly [answer: A, at
 // ---------- the store ----------
 
 export function memoryStore(now: () => number = Date.now): MemoryStore {
+  return build(now).store
+}
+
+function build(now: () => number): { store: MemoryStore; owned: (key: string, epoch: number) => Entry } {
   const keys = new Map<string, Entry>()
   // a key with no wake time has no row here
   const wakes = new Map<string, number>()
@@ -66,7 +72,7 @@ export function memoryStore(now: () => number = Date.now): MemoryStore {
     return e
   }
 
-  return {
+  const store: MemoryStore = {
     load: async (key): Promise<Loaded> => {
       const e = entry(key)
       return { snapshot: e.snapshot, version: e.version, cursor: e.cursor, epoch: ++e.epoch }
@@ -106,8 +112,97 @@ export function memoryStore(now: () => number = Date.now): MemoryStore {
     },
     keys: () => keys.size,
     dead: (key) => [...entry(key).dead],
+    wake: (key) => wakes.get(key),
     prune: (before) => {
       for (const e of keys.values()) e.results = retained(e.results, before)
     },
+  }
+  return { store, owned }
+}
+
+// ---------- the transactional store ----------
+
+/** What a `memoryTxStore` local step writes through: JSON rows, by table and id. */
+export interface MemoryTx {
+  get(table: string, id: string): Json | undefined
+  set(table: string, id: string, row: Json): void
+  delete(table: string, id: string): void
+  /** A table's rows, in the order they were first written. */
+  rows(table: string): [id: string, row: Json][]
+}
+
+export interface MemoryTxStore extends MemoryStore, TransactionalStore<MemoryTx> {
+  /** A table's committed rows — for tests and checkers, outside any transaction. */
+  table(name: string): Map<string, Json>
+}
+
+type Tables = Map<string, Map<string, Json>>
+
+// a stored value is a copy, as a serializing store's would be: a step that
+// mutates a row it handed over cannot change what was committed
+const copy = (value: Json): Json => JSON.parse(JSON.stringify(value)) as Json
+
+/** A transaction over `tables`: reads see its own writes, and nothing lands until `apply`. */
+const transaction = (tables: Tables): { tx: MemoryTx; apply: () => void } => {
+  const staged = new Map<string, Map<string, Json | undefined>>()
+  const writes = (table: string): Map<string, Json | undefined> => {
+    let t = staged.get(table)
+    if (t === undefined) staged.set(table, (t = new Map()))
+    return t
+  }
+  const read = (table: string, id: string): Json | undefined => {
+    const t = staged.get(table)
+    return t !== undefined && t.has(id) ? t.get(id) : tables.get(table)?.get(id)
+  }
+  const tx: MemoryTx = {
+    get: (table, id) => {
+      const row = read(table, id)
+      return row === undefined ? undefined : copy(row)
+    },
+    set: (table, id, row) => void writes(table).set(id, copy(row)),
+    delete: (table, id) => void writes(table).set(id, undefined),
+    rows: (table) => {
+      const ids = new Set([...(tables.get(table)?.keys() ?? []), ...(staged.get(table)?.keys() ?? [])])
+      return [...ids].flatMap((id): [string, Json][] => {
+        const row = read(table, id)
+        return row === undefined ? [] : [[id, copy(row)]]
+      })
+    },
+  }
+  const apply = (): void => {
+    for (const [name, rows] of staged) {
+      let t = tables.get(name)
+      if (t === undefined) tables.set(name, (t = new Map()))
+      for (const [id, row] of rows) {
+        if (row === undefined) t.delete(id)
+        else t.set(id, row)
+      }
+    }
+  }
+  return { tx, apply }
+}
+
+/**
+ * The reference transactional adapter: `memoryStore` plus a few in-memory
+ * tables that a local step writes in the same synchronous turn as its record.
+ */
+export function memoryTxStore(now: () => number = Date.now): MemoryTxStore {
+  const { store, owned } = build(now)
+  const tables: Tables = new Map()
+  return {
+    ...store,
+    stepTx: async (key, epoch, seq, index, name, fn) => {
+      const e = owned(key, epoch)
+      const done = e.steps.get(seq)?.find((s) => s.index === index)
+      if (done !== undefined) return done.result
+      const { tx, apply } = transaction(tables)
+      // fn's rows and the record land together: a throw from fn, or a result
+      // that cannot be written down, leaves both behind
+      const result = copy(fn(tx))
+      apply()
+      e.steps.set(seq, [...(e.steps.get(seq) ?? []), { index, name, result }])
+      return result
+    },
+    table: (name) => new Map(tables.get(name)),
   }
 }

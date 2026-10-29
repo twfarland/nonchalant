@@ -85,6 +85,11 @@ consumed message is not retained by the backing array
 - `take(latest)` with a non-empty queue either shifts one message or drains to
   the newest (dropping the rest through `onDrop`).
 - `take` on an empty queue reports **idle** (`pending: false`) and parks.
+- An iterator's `return()` withdraws its parked taker, which ends instead of
+  taking the next message. A wrapper reading its own mailbox beside the
+  generator (`durable()` does) relies on this to let go when its instance
+  ends, so the first message after a crash is not taken and requeued last
+  (`mailbox.test.ts`, "Self iterators").
 
 `bound` (`mailbox: n`) drops the **oldest** message on overflow, warns once,
 and routes the dropped message through `onDrop`. Drop-oldest, not

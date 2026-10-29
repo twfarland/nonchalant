@@ -21,10 +21,14 @@
     "build:site": "vite build",
     "preview:site": "vite preview",
     "cart-server": "vite-node examples/shared-cart/server.ts",
-    "chat-server": "vite-node examples/chat/server.ts"
+    "chat-server": "vite-node examples/chat/server.ts",
+    "quint": "node --experimental-strip-types --no-warnings scripts/quint.ts",
+    "models": "node --experimental-strip-types --no-warnings scripts/models.ts simulate",
+    "models:verify": "node --experimental-strip-types --no-warnings scripts/models.ts verify"
   },
   "devDependencies": {
     "@changesets/cli": "^3.0.3",
+    "@informalsystems/quint": "0.33.0",
     "@types/node": "^26.2.0",
     "@types/ws": "^8.18.1",
     "@vitest/coverage-v8": "^3.2.7",

@@ -27,7 +27,8 @@
   "files": [
     "dist",
     "src",
-    "spec"
+    "spec",
+    "!spec/quint"
   ],
   "publishConfig": {
     "exports": {

@@ -70,7 +70,7 @@ type Expectation =
   | { expect: 'raise'; ref: string; id?: number }
   | { expect: HostMsg }
 
-type Step = { recv: Json } | { unordered: Expectation[] } | Expectation
+type Step = { recv: Json } | { close: true } | { unordered: Expectation[] } | Expectation
 
 interface Vector {
   description: string
@@ -119,6 +119,12 @@ const runSession = async (vector: Vector): Promise<void> => {
     for (const step of vector.steps) {
       if ('recv' in step) {
         link.client.send(JSON.stringify(step.recv))
+      } else if ('close' in step) {
+        // the connection drops and a new one opens on the same host
+        await tick()
+        expect(received.slice(cursor), 'a message arrived before the close').toStrictEqual([])
+        link.disconnect()
+        link.reconnect()
       } else if ('unordered' in step) {
         const left = [...step.unordered]
         for (let k = 0; k < step.unordered.length; k++) {
@@ -149,6 +155,8 @@ describe('session vectors', () => {
       'session-call-errors.json',
       'session-crash.json',
       'session-done.json',
+      'session-reconnect-ended.json',
+      'session-reconnect.json',
       'session-relookup.json',
       'session-reply-order.json',
       'session-two-refs.json',

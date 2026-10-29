@@ -1,0 +1,22 @@
+{
+  "id": "chatcmpl-HandWrittenPlanToolCall",
+  "object": "chat.completion",
+  "created": 1793232000,
+  "model": "llama3.2",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": null,
+        "refusal": null,
+        "tool_calls": [
+          { "id": "call_HandWrittenSearch", "type": "function", "function": { "name": "search", "arguments": "{\"args\":\"what is a process?\"}" } }
+        ]
+      },
+      "logprobs": null,
+      "finish_reason": "tool_calls"
+    }
+  ],
+  "usage": { "prompt_tokens": 188, "completion_tokens": 19, "total_tokens": 207 }
+}

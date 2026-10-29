@@ -84,7 +84,8 @@ interface Cable {
 }
 
 // Ordered and async, like memoryPair; a message is dropped if the cable is
-// down when it would arrive, so nothing sneaks across a partition. Both
+// down when it would arrive, or has been down since it was sent, so nothing
+// sneaks across a partition, however quickly it heals. Both
 // failures look the same from either end: close, and later open.
 function cable(onChange: (state: CableState) => void, tap: (dir: Line['dir'], data: string) => void): Cable {
   let plugged = true
@@ -92,12 +93,15 @@ function cable(onChange: (state: CableState) => void, tap: (dir: Line['dir'], da
   let client: TransportHandlers | null = null
   let host: TransportHandlers | null = null
   const live = (): boolean => plugged && up
+  // each time the cable comes up is a new connection; a message lands only in the one it was sent on
+  let connection = 0
 
   const deliver = (dir: Line['dir'], data: string): void => {
     if (!live()) return
+    const sentOn = connection
     queueMicrotask(() => {
       const to = dir === 'up' ? host : client
-      if (!live() || to === null) return
+      if (!live() || connection !== sentOn || to === null) return
       tap(dir, data)
       to.message(data)
     })
@@ -108,6 +112,7 @@ function cable(onChange: (state: CableState) => void, tap: (dir: Line['dir'], da
     next()
     onChange({ plugged, up })
     if (was && !live()) {
+      connection++
       client?.close?.()
       host?.close?.()
     }

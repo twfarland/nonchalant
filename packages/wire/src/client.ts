@@ -13,13 +13,13 @@
 // cast/call on the facade are overridden to wire ops; pending calls reject on
 // raise, done, disconnect, and dispose, and a call made while disconnected
 // rejects immediately — the transport would drop it and no replay exists.
-// Casts made while disconnected queue per ref (bounded, drop-oldest) and are
+// Casts made while disconnected queue per ref (the newest `castQueue`) and are
 // sent right after the re-lookup, so they reach the fresh watch in order.
 // Isomorphic and DOM-free.
 
 import { spawn } from '@nonchalant/core'
 import type { Definition, Json, Process, Registry } from '@nonchalant/core'
-import { entryKey, enqueue, lookupMsg, raisedCallId, type Entry } from './entry.ts'
+import { CAST_QUEUE, entryKey, enqueue, lookupMsg, raisedCallId, type Entry } from './entry.ts'
 import { encode, decodeHost, type ClientMsg, type HostMsg } from './protocol.ts'
 import { pumpProc, WireError } from './pump.ts'
 import type { Transport } from './transport.ts'
@@ -32,9 +32,17 @@ export interface Connection<S extends { [K in keyof S]: Definition<unknown, unkn
   close(): void
 }
 
+export interface ConnectOpts {
+  /** Casts kept per ref while disconnected, for the re-lookup to send; past this the oldest is dropped. Default 64; 0 keeps none. */
+  castQueue?: number
+}
+
 export function connect<S extends { [K in keyof S]: Definition<unknown, unknown, unknown> }>(
   transport: Transport,
+  opts?: ConnectOpts,
 ): Connection<S> {
+  const cap = opts?.castQueue ?? CAST_QUEUE
+  if (!(Number.isInteger(cap) && cap >= 0)) throw new Error('nonchalant/wire: castQueue needs a non-negative integer')
   const session =
     (globalThis.crypto as { randomUUID?: () => string } | undefined)?.randomUUID?.() ??
     Math.random().toString(36).slice(2)
@@ -128,7 +136,7 @@ export function connect<S extends { [K in keyof S]: Definition<unknown, unknown,
     face['cast'] = (msg: Json): void => {
       if (entry.dead) return
       if (connected) out({ op: 'cast', ref, msg })
-      else entry.queued = enqueue(entry.queued, msg)
+      else if (cap > 0) entry.queued = enqueue(entry.queued, msg, cap)
     }
     face['call'] = (msg: Json): Promise<Json | undefined> =>
       new Promise((resolve, reject) => {

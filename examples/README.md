@@ -29,6 +29,7 @@ local server, and durable-sqlite is Node-only and runs as a test.
 | `mario/` | ⏱ the golden demo: 1 view yield, at most 2 DOM writes in any frame, CI-asserted |
 | `7guis/` | the classic seven; ⏱ cells last (it stresses derivations) |
 | `js-framework-benchmark/` | ⏱ the standard krausest benchmark app, keyed, with exact DOM-operation counts |
+| `charts/` | ⏱ bar and line charts as keyed SVG marks over a series stored by id, held to the same exact DOM-write counts |
 | `inspector/` | `enable.ts`: the `?inspect` switch that docks `@nonchalant/inspect` on a page |
 
 `lib/` contains reusable code built from the public primitives. It currently
@@ -60,6 +61,8 @@ Notes:
   processes in the tab. The page binds to their state like any other demo.
   Press *kill the machine* during a question to see `durable()` recover the
   process from its journal.
+  The stub model is the default; `?model=claude` or
+  `?model=openai&id=…&base=…` runs a real one, with the key held in memory only.
 - **job:** Press *start import*, then break things while it runs. *Disconnect
   client* leaves the job running on the worker and marks the page's view
   stale until *reconnect*. *Kill worker* disposes the process mid-record;
@@ -111,3 +114,9 @@ Notes:
   select writes two class attributes, and appending a row inserts one and
   rebinds the existing bindings in place without creating any. Submitting it
   to the benchmark harness repo is a separate, external step.
+- **charts:** Click *change one value* and watch the meter under the bar
+  chart: one attribute. Click a bar to remove it, *add a bar*, or *spike one*
+  to push a value past the axis top and see what a rescale costs. The line
+  streams a point every tick; once its window is full each tick is one
+  insert, one removal, and one transform. `charts/charts.test.ts` asserts
+  each count, with the spy from the benchmark's test.

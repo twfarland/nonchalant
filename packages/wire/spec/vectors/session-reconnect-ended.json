@@ -1,0 +1,18 @@
+{
+  "description": "a process that changes and ends while a client is away is gone when it returns: its re-lookup answers with a full snapshot of a fresh process",
+  "steps": [
+    { "recv": { "op": "lookup", "ref": "r1", "name": "counter", "v": 3, "args": { "start": 1 } } },
+    { "expect": "yield", "ref": "r1", "state": { "n": 1 }, "full": true },
+    { "close": true },
+    { "recv": { "op": "lookup", "ref": "r2", "name": "counter", "v": 3, "args": { "start": 1 } } },
+    { "expect": "yield", "ref": "r2", "state": { "n": 1 }, "full": true },
+    { "recv": { "op": "cast", "ref": "r2", "msg": { "type": "add", "n": 5 } } },
+    { "expect": "yield", "ref": "r2", "state": { "n": 6 } },
+    { "recv": { "op": "cast", "ref": "r2", "msg": { "type": "stop" } } },
+    { "expect": { "op": "done", "ref": "r2" } },
+    { "close": true },
+    { "recv": { "op": "lookup", "ref": "r1", "name": "counter", "v": 3, "args": { "start": 1 } } },
+    { "expect": "yield", "ref": "r1", "state": { "n": 1 }, "full": true },
+    { "recv": { "op": "exit", "ref": "r1" } }
+  ]
+}

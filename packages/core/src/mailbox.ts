@@ -33,6 +33,14 @@ export class Fifo<T> {
     return v
   }
 
+  /** Remove one item by identity; false if it is not queued. O(n), for the rare withdrawal. */
+  remove(v: T): boolean {
+    const i = this.items.indexOf(v, this.head)
+    if (i < 0) return false
+    this.items.splice(i, 1)
+    return true
+  }
+
   drain(): T[] {
     const rest = this.items.slice(this.head) as T[]
     this.items = []
@@ -118,7 +126,8 @@ export class Mailbox<In> {
     return msg
   }
 
-  take(latest: boolean): Promise<IteratorResult<In>> {
+  /** `park` is handed the taker when the queue is empty, so its iterator can withdraw it. */
+  take(latest: boolean, park?: (taker: Taker<In>) => void): Promise<IteratorResult<In>> {
     if (this.queue.size() > 0) {
       const msg = latest ? this.drainToNewest() : this.queue.shift()
       this.hooks.onDeliver?.()
@@ -126,7 +135,16 @@ export class Mailbox<In> {
     }
     if (this.closed) return Promise.resolve({ value: undefined as never, done: true })
     this.hooks.onIdle?.()
-    return new Promise((resolve) => this.takers.push({ resolve, latest }))
+    return new Promise((resolve) => {
+      const taker = { resolve, latest }
+      this.takers.push(taker)
+      park?.(taker)
+    })
+  }
+
+  /** Unpark a taker its iterator has abandoned: it ends, and takes nothing more. */
+  withdraw(taker: Taker<In>): void {
+    if (this.takers.remove(taker)) taker.resolve({ value: undefined as never, done: true })
   }
 
   /** `wrap` runs around the resolution of parked takers (process: resume in scope). */
@@ -143,13 +161,28 @@ export class Mailbox<In> {
 
 // ---------- self ----------
 
+// return() withdraws a parked next(), as the iterator protocol asks: an
+// abandoned iterator must not take a message meant for whoever reads next
+const reader = <In>(mailbox: Mailbox<In>, latest: boolean): AsyncIterator<In> => {
+  let parked: Taker<In> | undefined
+  const park = (t: Taker<In>): void => {
+    parked = t
+  }
+  return {
+    next: () => mailbox.take(latest, park),
+    return: () => {
+      if (parked !== undefined) mailbox.withdraw(parked)
+      parked = undefined
+      return Promise.resolve({ value: undefined as never, done: true })
+    },
+  }
+}
+
 export const selfFor = <In>(
   mailbox: Mailbox<In>,
   face: Pick<Self<In>, 'signal' | 'cast' | 'spawn' | 'busy'>,
 ): Self<In> => ({
   ...face,
-  [Symbol.asyncIterator]: (): AsyncIterator<In> => ({ next: () => mailbox.take(false) }),
-  latest: (): AsyncIterable<In> => ({
-    [Symbol.asyncIterator]: (): AsyncIterator<In> => ({ next: () => mailbox.take(true) }),
-  }),
+  [Symbol.asyncIterator]: () => reader(mailbox, false),
+  latest: (): AsyncIterable<In> => ({ [Symbol.asyncIterator]: () => reader(mailbox, true) }),
 })

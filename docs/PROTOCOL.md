@@ -6,7 +6,11 @@ state patches rather than markup or code**. Any language can implement a host;
 this file and the conformance vectors
 (`packages/wire/spec/vectors/*.json`, format in `packages/wire/spec/README.md`)
 are the contract. External hosts certify against the same vectors the reference
-implementation runs in CI (`packages/wire/test/vectors.test.ts`).
+implementation runs in CI (`packages/wire/test/vectors.test.ts`). How a whole
+session behaves across drops, crashes, and reconnects (calls settle once, casts
+arrive in order, the client converges on the host's state) is model-checked
+in Quint, and the model's traces replay against the reference client and host
+in CI (`packages/wire/spec/quint/`).
 
 ## Messages
 
@@ -129,10 +133,17 @@ way. The ref never becomes watched.
   sends patches between consecutive *observed* snapshots. Patches always
   compose; clients cannot tell the difference.
 - A cast made while disconnected cannot reach the host. The reference client
-  keeps the newest 64 per ref and sends them right after the reconnect
-  re-lookup, so they reach the fresh watch in order. A call made while
-  disconnected rejects at once, because a reply to it could not be told apart
-  from one to a call that was never sent.
+  keeps the newest 64 per ref (`connect`'s `castQueue` option) and sends them
+  right after the reconnect re-lookup, so they reach the fresh watch in order.
+  A call made while disconnected rejects at once, because a reply to it could
+  not be told apart from one to a call that was never sent. A call sent while
+  the transport is going down (a WebSocket that is closing drops what it is
+  given) stays pending until the transport reports the close, then rejects.
+- A process-level raise ends the watch but not the connection, so the
+  reference client does not look the ref up again on its own: the facade keeps
+  its last value and reads stale until the transport reconnects, or until it is
+  disposed and its name looked up afresh. Casts to it meanwhile reach an
+  unwatched ref and are dropped; calls raise with their id.
 - Message size is a host limit rather than a protocol constant. The reference
   Node host accepts client messages up to 1 MiB by default and closes the
   connection with WebSocket code 1009 above that.
@@ -140,7 +151,12 @@ way. The ref never becomes watched.
 ## Transports
 
 A transport carries opaque strings, ordered and reliably, and reports
-open/close. Two additional rules for shared buses (e.g. BroadcastChannel),
+open/close. A message in flight when the connection drops is lost: a transport
+that reconnects MUST NOT deliver into the new connection anything sent on the
+old one. A socket gets this by being a new socket; the reference in-memory pair
+numbers its connections and drops a message sent on an earlier one. A late
+delivery would land a patch on a snapshot it was not computed against, or a
+`done` on a facade that has already looked its process up again. Two additional rules for shared buses (e.g. BroadcastChannel),
 where every peer hears every message:
 
 - Peers MUST ignore anything that does not decode as a message addressed to

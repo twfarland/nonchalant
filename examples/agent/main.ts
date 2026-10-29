@@ -15,10 +15,42 @@ import { durable, memoryStore } from '@nonchalant/durable'
 import { mount } from '@nonchalant/dom'
 import { button, div, h2, input, li, span, ul } from '@nonchalant/dom/tags'
 import { agent, type AgentArgs, type AgentMsg, type AgentState, type Tools } from './agent.ts'
-import { stubModel } from './llm.ts'
+import { claudeModel } from './claude.ts'
+import { stubModel, type Model } from './llm.ts'
+import { openAiModel } from './openai.ts'
 import { approvals, calc, search, type ApprovalMsg, type ApprovalState, type ToolState } from './tools.ts'
 
 type Agent = Process<AgentState | undefined, AgentMsg>
+
+// ---------- the model ----------
+
+// the stub unless the address asks for a real one: `?model=claude`, or
+// `?model=openai&id=llama3.2&base=http://localhost:11434/v1` for any
+// OpenAI-compatible server. The key is typed into a prompt and lives only in
+// this closure: not in the address, not in storage
+function chooseModel(params: URLSearchParams): Model {
+  const ask = (what: string): string => window.prompt(`${what} (held in memory for this tab only)`) ?? ''
+  switch (params.get('model')) {
+    case 'claude':
+      return claudeModel({
+        apiKey: ask('Anthropic API key'),
+        headers: { 'anthropic-dangerous-direct-browser-access': 'true' },
+      })
+    case 'openai': {
+      const base = params.get('base')
+      return openAiModel({
+        model: params.get('id') ?? '',
+        apiKey: ask('API key, or nothing for a local server'),
+        ...(base === null ? {} : { baseUrl: base }),
+      })
+    }
+    case null:
+      return stubModel()
+  }
+  return stubModel()
+}
+
+const model = chooseModel(new URLSearchParams(location.search))
 
 // ---------- the parts ----------
 
@@ -38,7 +70,7 @@ const run = durable(agent, { store, key: (args: AgentArgs) => args.id })
 
 const brain = registry({
   agent: define<AgentState, AgentMsg, { id: string }>((self, args) =>
-    run(self, { ...args, model: stubModel(), tools })),
+    run(self, { ...args, model, tools })),
 })
 
 const generation = cell(0)
@@ -74,7 +106,10 @@ function Ask(): VNode {
       },
     }),
     button({ onclick: ask, disabled: busy }, 'ask'),
-    span({ class: 'muted' }, () => state()?.status ?? 'starting…'))
+    span({ class: 'muted' }, () => {
+      const error = state()?.error ?? null
+      return error === null ? state()?.status ?? 'starting…' : `failed: ${error}`
+    }))
 }
 
 // The transcript is the whole conversation, the streaming answer included: while

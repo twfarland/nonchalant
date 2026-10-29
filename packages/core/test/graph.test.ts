@@ -438,6 +438,46 @@ describe('effect lifecycle', () => {
     flush()
     expect(childRuns).toBe(1) // child was disposed with the parent, not leaked
   })
+
+  it('a binding created untracked inside a running effect is queued after that effect', () => {
+    const src = source<{ keys: number; n: number }>({ keys: 0, n: 0 })
+    const shared = derive(() => src().n)
+    const log: string[] = []
+    // read first, so the derive's wake reaches the follower before the outer binding
+    const stopHead = effect(() => void shared())
+    const outer = binding(() => {
+      log.push(`outer ${src().keys}`)
+      untracked(() => binding(() => void log.push(`inner ${shared()} ${src().keys}`)))
+    })
+    log.length = 0
+    src.publish({ keys: 1, n: 1 })
+    flush()
+    expect(log).toEqual(['outer 1', 'inner 1 1', 'inner 1 1'])
+    unbind(outer)
+    stopHead()
+  })
+
+  it("an effect's re-run neither disposes nor re-runs the bindings that follow it", () => {
+    const src = source<{ keys: number; n: number }>({ keys: 0, n: 0 })
+    let innerRuns = 0
+    let created = false
+    const outer = binding(() => {
+      void src().keys
+      if (created) return
+      created = true
+      untracked(() => binding(() => {
+        innerRuns++
+        void src().n
+      }))
+    })
+    src.publish({ keys: 1, n: 0 })
+    flush()
+    expect(innerRuns).toBe(1)
+    src.publish({ keys: 1, n: 1 })
+    flush()
+    expect(innerRuns).toBe(2)
+    unbind(outer)
+  })
 })
 
 describe('derive as Process', () => {

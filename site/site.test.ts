@@ -424,7 +424,9 @@ describe('the architecture diagrams', () => {
       })
     }
     await expect(mermaid.parse('flowchart LR; A[[[broken')).rejects.toBeTruthy() // and a bad one fails
-  }, 30_000)
+    // a validity check, not a timing budget: importing mermaid takes ~3s alone
+    // and over 45s beside the full suite's workers on a loaded machine
+  }, 120_000)
 })
 
 describe('the plain highlighter', () => {

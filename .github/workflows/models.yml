@@ -1,0 +1,81 @@
+# Checks the Quint models of the durable journal and the wire session
+# (scripts/models.ts). Every change to either package runs the simulator over
+# each model, including the fixed bugs it must still catch. Nightly, Apalache
+# checks the invariants exhaustively to a fixed depth, and the simulator runs
+# twenty times as many samples. `pnpm test` replays the committed traces and
+# needs neither Quint nor Java; this workflow is what keeps the models honest.
+
+name: Models
+
+on:
+  push:
+    paths:
+      - 'packages/durable/**'
+      - 'packages/wire/**'
+      - 'scripts/models.ts'
+      - 'scripts/quint.ts'
+      - '.github/workflows/models.yml'
+  pull_request:
+    paths:
+      - 'packages/durable/**'
+      - 'packages/wire/**'
+      - 'scripts/models.ts'
+      - 'scripts/quint.ts'
+      - '.github/workflows/models.yml'
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: models-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: true
+
+jobs:
+  simulate:
+    runs-on: ubuntu-latest
+    name: quint simulate
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - run: pnpm install --frozen-lockfile
+
+      - if: github.event_name != 'schedule'
+        run: pnpm models
+
+      - if: github.event_name == 'schedule'
+        run: pnpm models --samples 100000
+
+  verify:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    name: apalache verify
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      # Apalache needs Java 17 or later; Quint downloads Apalache itself
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - run: pnpm install --frozen-lockfile
+
+      - run: pnpm models:verify

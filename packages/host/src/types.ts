@@ -1,15 +1,38 @@
-import type { IncomingMessage } from 'node:http'
+import type { IncomingMessage, Server as HttpServer } from 'node:http'
+import type { Server as HttpsServer } from 'node:https'
 import type { Definition, RegistryHandle } from '@nonchalant/core'
 import type { Exposable } from '@nonchalant/wire'
 
 export interface ServeOpts<S extends { [K in keyof S]: Definition<unknown, unknown, unknown> }> {
-  /** TCP port; 0 (default) picks an ephemeral one. */
+  /** TCP port; 0 (default) picks an ephemeral one. Not with `server`. */
   port?: number
+  /**
+   * Interface to listen on. Default '127.0.0.1', so only this machine can
+   * connect; a deployment sets '0.0.0.0' or '::' (or one interface's address)
+   * explicitly. Not with `server`.
+   */
+  host?: string
+  /**
+   * The app's own HTTP or HTTPS server to share instead of listening on one of
+   * the host's own. serve attaches its WebSocket upgrade (on `path` only) and
+   * GET /schema to it; every other request and upgrade stays with the app's
+   * handlers. The app binds and closes the server itself, so `port` and
+   * `host` are refused alongside it, and close() releases only what serve
+   * attached. Attach the app's request and upgrade handlers first: one
+   * added after serve also receives GET /schema and the host's upgrades.
+   */
+  server?: HttpServer | HttpsServer
   /** WebSocket path. Default '/'. */
   path?: string
   /** Largest accepted client message in bytes; oversize closes the connection (ws code 1009). Default 1 MiB. */
   maxPayloadBytes?: number
-  /** Browser origins allowed to open a WebSocket. An array rejects clients with no Origin header. */
+  /**
+   * Browser origins allowed to open a WebSocket. An array rejects clients with
+   * no Origin header. Default: loopback origins (http(s)://localhost,
+   * 127.x.x.x, [::1], any port) and clients that send no Origin, so a page on
+   * another site cannot reach a host on this machine through its visitor's
+   * browser. A deployment lists its real origins.
+   */
   allowedOrigins?: readonly string[] | OriginPolicy
   /** Authenticate the schema request and WebSocket upgrade. Omit only for trusted/local use. */
   authorize?: (request: IncomingMessage) => boolean | Promise<boolean>
@@ -21,7 +44,11 @@ export interface ServeOpts<S extends { [K in keyof S]: Definition<unknown, unkno
    * upgrade (500). Default: every connection shares the registry unscoped.
    */
   scope?: (request: IncomingMessage, reg: RegistryHandle<S>) => Exposable | Promise<Exposable>
-  /** Cap on concurrently watched refs per connection; a lookup past it raises to that client. Omit for no cap. */
+  /**
+   * Cap on concurrently watched refs per connection; a lookup past it raises
+   * to that client. Watched entries are never evicted, so this is what bounds
+   * the memory one connection can hold. Default 1000; `Infinity` for no cap.
+   */
   maxWatchesPerConnection?: number
   /**
    * Token bucket for one client's lookups: `max` per `perMs`, up to `burst`
@@ -73,9 +100,12 @@ export type OriginPolicy = (
 export interface HostHandle<S extends { [K in keyof S]: Definition<unknown, unknown, unknown> }> {
   /** Host-side access to the same processes clients see. */
   registry: RegistryHandle<S>
-  port: number
-  url: string
+  /** The bound TCP port, read from the server's address. */
+  readonly port: number
+  /** ws://address:port/path for the bound address (IPv6 in brackets). */
+  readonly url: string
   /** Live session (connection) count. */
   sessions(): number
+  /** End every session and release what serve made or attached; a shared `server` keeps listening. */
   close(): Promise<void>
 }

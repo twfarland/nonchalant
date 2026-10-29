@@ -25,7 +25,10 @@
 //
 // Item construction inside a region runs `untracked` so nested bindings become
 // independent effects (owned by the item's disposer, not the region's effect —
-// a region re-run must not tear down the bindings of items it reuses).
+// a region re-run must not tear down the bindings of items it reuses). They
+// still follow the region's binding in a flush (core's `untracked`), so a
+// region that removes an item runs, and disposes it, before the item's own
+// bindings can re-run against state that no longer holds it.
 //
 // The pieces: keyed.ts (matching and the LIS, no DOM), region.ts (dynamic
 // slots), element.ts (create, patch, remove), children.ts (static children and

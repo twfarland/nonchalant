@@ -24,8 +24,9 @@ application data stays inert. It does not make every attribute safe: treat
 URLs from users as untrusted input and check the renderer's current attribute
 policy in the [API reference](docs/api.md#nonchalantdom).
 
-**Hosting.** `@nonchalant/host` is open by default, for local examples. A
-deployed host is responsible for:
+**Hosting.** `@nonchalant/host` defaults to a local app: it listens on
+loopback only, accepts pages from loopback origins only, and asks for no
+credentials. A deployed host is responsible for:
 
 - **Who may connect.** `authorize` authenticates the schema request and the
   WebSocket upgrade with a real credential. `allowedOrigins` checks the

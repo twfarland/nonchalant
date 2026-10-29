@@ -10,7 +10,8 @@ import { join } from 'node:path'
 import { define, registry, spawn } from '@nonchalant/core'
 import type { Cast } from '@nonchalant/core'
 import { durable, Fenced, scheduler, type DurableProc } from '@nonchalant/durable'
-import { storeConformance } from '@nonchalant/durable/conformance'
+import { storeConformance, transactionalConformance } from '@nonchalant/durable/conformance'
+import type { DatabaseSync } from 'node:sqlite'
 import { sqliteStore } from './sqlite-store.ts'
 
 const sqlite = await import('node:sqlite').catch(() => undefined)
@@ -24,6 +25,19 @@ const settle = async (turns = 40): Promise<void> => {
 
 describe.skipIf(sqlite === undefined)(`sqliteStore${reason}`, () => {
   storeConformance((now) => sqliteStore(new sqlite!.DatabaseSync(':memory:'), now), { describe, it, expect })
+  transactionalConformance((now) => {
+    const db = new sqlite!.DatabaseSync(':memory:')
+    db.exec('CREATE TABLE rows (id TEXT PRIMARY KEY, value INTEGER NOT NULL)')
+    const read = db.prepare('SELECT value FROM rows WHERE id = ?')
+    return {
+      store: sqliteStore(db, now),
+      put: (tx: DatabaseSync, id: string, value: number) => void tx.prepare('INSERT OR REPLACE INTO rows (id, value) VALUES (?, ?)').run(id, value),
+      get: (id) => {
+        const row = read.get(id)
+        return row === undefined ? undefined : Number(row['value'])
+      },
+    }
+  }, { describe, it, expect })
 })
 
 // ---------- a file that outlives its process ----------

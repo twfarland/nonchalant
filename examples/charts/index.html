@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Charts — nonchalant</title>
+<link rel="stylesheet" href="../shared.css">
+<style>
+  .charts { display: flex; flex-direction: column; gap: 1.25rem; max-width: 40rem; }
+  .panel { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 1rem 1.25rem; }
+  .panel h2 { font-size: 0.95rem; margin: 0 0 0.5rem; }
+  .row { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center; margin-top: 0.5rem; }
+  .chart { width: 100%; height: auto; display: block; overflow: hidden; }
+  .chart text { font-size: 11px; fill: var(--muted); font-family: system-ui, sans-serif; }
+  .grid line { stroke: var(--line); }
+  .grid text { text-anchor: end; font-variant-numeric: tabular-nums; }
+  .bar { cursor: pointer; }
+  .bar rect { fill: var(--accent); transition: height 0.2s; }
+  .bar:hover rect { fill: var(--danger); }
+  .bar text { text-anchor: middle; }
+  .line line { stroke: var(--accent); stroke-width: 2.5; stroke-linecap: round; }
+  .meter { font-size: 0.8rem; color: var(--muted); font-variant-numeric: tabular-nums; margin-top: 0.25rem; }
+</style>
+</head>
+<body>
+<div class="split">
+<main class="demo">
+<h1>Charts <span class="muted">— keyed SVG marks, held to DOM-write budgets</span></h1>
+<div id="app"></div>
+</main>
+<aside class="explain">
+<h2>How it works</h2>
+<p>A chart library usually redraws its whole SVG when the data changes. Here each chart is a keyed list of SVG marks bound to one process's series, so a change touches only the marks it moves. The meter under each chart counts the DOM writes its last update made (a <code>MutationObserver</code> on the SVG), and <code>charts.test.ts</code> asserts the same counts in CI: one changed bar is one attribute write, one new point is one inserted node, one removed point is one removed node and no moves.</p>
+
+<h2>Store the series by id</h2>
+<p>The series keeps the drawing order in <code>ids</code> and each number in <code>values[id]</code>. A mark reads only its own entry, so changing one value is one <code>set</code> op that wakes one mark's binding. The keyed hole reads the ids and nothing else, so it stays asleep. This is the shape of the selection recipe in <code>docs/recipes.md</code>, applied to numbers.</p>
+<pre><code><span class="k">export</span> <span class="k">type</span> Series = {
+  ids: number[]                    <span class="c">// drawing order</span>
+  values: Record&lt;number, number&gt;   <span class="c">// id → value</span>
+  labels: Record&lt;number, string&gt;
+  next: number
+}
+
+<span class="k">case</span> <span class="s">'set'</span>:
+  <span class="k">if</span> (s.values[msg.id] === <span class="k">undefined</span> || s.values[msg.id] === msg.value) <span class="k">continue</span>
+  s = setValue(s, msg.id, msg.value)
+  <span class="k">break</span></code></pre>
+
+<h2>A bar is one attribute</h2>
+<p>A bar that grows up from a baseline normally needs two writes per change, <code>y</code> and <code>height</code>. Flipping the rect about the baseline fixes <code>y</code>, so the value is one attribute. The axis top is a <code>derive</code>: it re-runs on every change, but while its result stays the same it wakes nobody.</p>
+<pre><code><span class="k">const</span> top = derive(() =&gt; niceMax(valuesOf(s())))
+
+h(<span class="s">'g'</span>, { key: id, <span class="k">class</span>: <span class="s">'bar'</span>, transform: <span class="s">`translate(${barX(i)},0)`</span> },
+  h(<span class="s">'rect'</span>, { width: BAR_W, y: -PLOT_H, transform: <span class="s">'scale(1,-1)'</span>,
+    height: () =&gt; scale(s().values[id] ?? 0, top(), PLOT_H) }),
+  h(<span class="s">'text'</span>, { x: BAR_W / 2, y: PLOT_H + 16 }, name))</code></pre>
+<p>Bars are placed by position, so removing a middle bar slides the bars after it: one <code>transform</code> each, no moves. <em>Spike one</em> pushes a value past the axis top, and then every height and four axis labels change. The meter shows that too. A budget that counts the change has to count a rescale as well.</p>
+
+<h2>A line is keyed segments, not one path</h2>
+<p>A single <code>&lt;path d&gt;</code> would also be one write per change, but that one write re-serializes and re-parses the whole line, so the count would hide the work. Here the line is one <code>&lt;line&gt;</code> per point after the first, keyed by the point it ends at, and each end reads only its own point. Changing a value moves the two ends that meet there (two writes; one for the newest point). Appending a point inserts one segment.</p>
+<pre><code><span class="k">function</span> Segment(s: Chart, top: Process&lt;number&gt;, a: number, b: number): VNode {
+  <span class="k">return</span> h(<span class="s">'line'</span>, {
+    key: b,
+    x1: lineX(a),
+    x2: lineX(b),
+    y1: () =&gt; yOf(s().values[a] ?? 0, top()),
+    y2: () =&gt; yOf(s().values[b] ?? 0, top()),
+  })
+}</code></pre>
+<p>The x of a point is fixed by its id, and the window scrolls by moving the group that holds the segments. When the window is full, a new point is one insert, one removal, and one <code>transform</code>, whatever the window's size. Round line caps hide the joins.</p>
+
+<h2>Removing a mark</h2>
+<p>A removed mark gets no writes at all, even though its own bindings read the entry that was just deleted. The keyed hole that holds it runs first in the same update and disposes those bindings before they can run. So removing a point is one removal and nothing else.</p>
+</aside>
+</div>
+<script type="module" src="./main.ts"></script>
+</body>
+</html>

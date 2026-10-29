@@ -174,14 +174,14 @@ The protocol, its codec, transports, and both ends of a connection. Isomorphic.
 
 | export | signature | what it does | concept |
 |---|---|---|---|
-| `connect` | `connect<S>(transport: Transport)` → `Connection<S>` | A registry whose lookups are served by the other end. Remote processes have the full Process face; `close()` tears it down. Casts made while disconnected queue per ref (the newest 64) and are sent after the re-lookup; calls made while disconnected reject at once. A call's reply is not ordered against the process's yields. | [Wire](concepts.md#wire) |
+| `connect` | `connect<S>(transport: Transport, opts?: ConnectOpts)` → `Connection<S>` | A registry whose lookups are served by the other end. Remote processes have the full Process face; `close()` tears it down. Casts made while disconnected queue per ref (the newest `castQueue`, default 64) and are sent after the re-lookup; calls made while disconnected reject at once. A call's reply is not ordered against the process's yields. | [Wire](concepts.md#wire) |
 | `expose` | `expose(reg: Exposable, transport: Transport, opts?: ExposeOpts)` → `() => void` | Serves a registry, or any `Exposable` gateway, over a transport. Returns a disposer that releases every watch. | [Wire](concepts.md#wire) |
 | `WireError` | `class WireError extends Error { detail: Json }` | What remote failures reject and throw with. `detail` is the JSON the host sent. | [Error handling](errors.md#the-wire) |
 | `webSocketTransport` | `webSocketTransport(url, opts?: { retryDelay? })` → `Transport & { close() }` | A reconnecting WebSocket client. Redials with exponential backoff (base 500 ms, up to 8×, jittered to 50–100%). | [Wire](concepts.md#wire) |
 | `portTransport` | `portTransport(port: MessageEndpoint)` → `Transport` | A transport over a `Worker`, `MessagePort`, or `worker_threads` port. | [Wire](concepts.md#wire) |
 | `workerEndpoint` | `workerEndpoint()` → `MessageEndpoint` | Inside a browser worker, the global scope as a port back to the page. | [Wire](concepts.md#wire) |
 | `broadcastChannelTransport` | `broadcastChannelTransport(name)` → `Transport & { close(); announce() }` | A bus between tabs. The hosting tab calls `announce()` once it serves. | [Wire](concepts.md#wire) |
-| `memoryPair` | `memoryPair()` → `MemoryLink` | An in-memory client/host pair with `disconnect()`, `reconnect()`, and `settle()`, for tests. | [Testing](testing.md) |
+| `memoryPair` | `memoryPair(opts?: MemoryPairOpts)` → `MemoryLink` | An in-memory client/host pair with `disconnect()`, `reconnect()`, and `settle()`, for tests. A message in flight at a disconnect is dropped, even if the link heals before it would land. `manual: true` holds every message until `deliver(to)` or `settle()` hands it over. | [Testing](testing.md) |
 | `encode` | `encode(msg: ClientMsg \| HostMsg)` → `string` | Serializes a protocol message. | [Protocol](PROTOCOL.md) |
 | `PROTOCOL` | `3` | The protocol revision. Every lookup carries it as `v`; a host answers a lookup with a different `v` with a raise. `GET /schema` on `@nonchalant/host` reports it too. | [Protocol](PROTOCOL.md) |
 | `decodeClient` / `decodeHost` | `(data: string)` → `ClientMsg \| null` / `HostMsg \| null` | Validates and decodes one direction; `null` for garbage or the wrong direction. | [Protocol](PROTOCOL.md) |
@@ -190,7 +190,10 @@ The protocol, its codec, transports, and both ends of a connection. Isomorphic.
 |---|---|
 | `Transport` | `{ send(data: string): void; subscribe(handlers): () => void }` |
 | `TransportHandlers` | `{ message(data: string): void; open?(): void; close?(): void }` |
-| `MemoryLink` | `{ client, host, disconnect(), reconnect(), settle() }` |
+| `MemoryLink` | `{ client, host, disconnect(), reconnect(), settle(), inFlight(to), deliver(to) }`; `inFlight` and `deliver` are for manual mode |
+| `MemoryPairOpts` | `{ manual?: boolean; disconnected?: boolean }`: hold messages until delivered by hand; start partitioned until the first `reconnect()` |
+| `LinkEnd` | `'client' \| 'host'` |
+| `ConnectOpts` | `{ castQueue?: number }`: casts kept per ref while disconnected (default 64; 0 keeps none) |
 | `MessageEndpoint` | `{ postMessage(data), addEventListener('message', fn), start?() }` |
 | `WebSocketTransportOpts` | `{ retryDelay?: number }` |
 | `Connection<S>` | `Registry<S> & { close(): void }` |
@@ -220,28 +223,36 @@ storage port. Isomorphic. [Processes on the server](server.md) is the guide.
 
 | export | signature | what it does |
 |---|---|---|
-| `durable` | `durable<T extends Json, In extends Json \| DurableCall, Args>(proc: DurableProc<T, In, Args>, opts: DurableOpts<T, Args>)` → `Proc<T, In, Args>` | Wraps a process so each message is journaled before it is handled, and its state, cursor, and call answers are committed together when the process asks for the next one. The result is an ordinary `Proc`. |
+| `durable` | `durable<T extends Json, In extends Json \| DurableCall, Args>(proc: DurableProc<T, In, Args>, opts: DurableOpts<T, Args>)` → `Proc<T, In, Args>`; or `(proc: DurableTxProc<T, In, Args, Tx>, opts: DurableOpts<T, Args, TransactionalStore<Tx>>)` | Wraps a process so each message is journaled before it is handled, and its state, cursor, and call answers are committed together when the process asks for the next one. The result is an ordinary `Proc`. A body that uses `local` takes the second form, so its store must be transactional. After a restart, a body reading `self.latest()` takes the oldest message an earlier activation started before anything newer. |
 | `memoryStore` | `memoryStore(now?: () => number)` → `MemoryStore` | The in-memory `Store` adapter, for tests and demos. `now` (default `Date.now`) stamps committed answers for `prune`. |
+| `memoryTxStore` | `memoryTxStore(now?: () => number)` → `MemoryTxStore` | `memoryStore` plus in-memory tables that a local step writes through (`MemoryTx`), committed in the same synchronous turn as the step's record. The reference `TransactionalStore`. |
 | `Fenced` | `class Fenced extends Error` | What a store write rejects with when a later `load` of the same key has claimed it. A durable process that meets it returns quietly and leaves the key to the newer activation. |
 | `scheduler` | `scheduler(opts: SchedulerOpts)` → `Scheduler` | Wakes keys whose journaled deadlines (or failed attempts) are due: asks the store's `due` every `interval` and calls `wake(key)` for each, usually a registry lookup. Runs a pass at once; disposable. |
 | `storeConformance` | `storeConformance(make: (now: () => number) => ConformanceStore \| Promise<ConformanceStore>, t: ConformanceTest)` → `void` | From `@nonchalant/durable/conformance`. Registers the `Store` contract as tests through the runner's own `describe`/`it`/`expect`; `make` returns an empty store stamping answers with `now`. |
+| `transactionalConformance` | `transactionalConformance<Tx>(make: (now: () => number) => TxHarness<Tx> \| Promise<TxHarness<Tx>>, t: ConformanceTest)` → `void` | From `@nonchalant/durable/conformance`. Registers the `stepTx` contract: one test per crash point inside a local step (before the transaction, `fn` throwing, a result that cannot be recorded, after commit), a stale epoch refused before `fn` runs, and overlapping calls running `fn` once. Run it alongside `storeConformance`. |
 
 | type | what it is |
 |---|---|
 | `DurableProc<T, In, Args>` | `(self: Self<In>, args: Args, durable: Durable<T>) => AsyncGenerator<T>` |
 | `Durable<T>` | `restored: T \| undefined` (the last committed state, migrated); `step(name, fn: (idempotencyKey: string) => R \| Promise<R>)` (an effect recorded exactly once; `fn` gets `${key}#${seq}#${index}`, stable across replays); `call(name, invoke: (callId: string) => Promise<R>)` (a call with a replay-stable id); `sleep(name, ms)` (a journaled deadline, which also makes the key due for a `scheduler`). |
+| `DurableTxProc<T, In, Args, Tx>` | `(self: Self<In>, args: Args, durable: DurableTx<T, Tx>) => AsyncGenerator<T>`: a body that runs on a `TransactionalStore<Tx>`. A `DurableProc` is assignable to it. |
+| `DurableTx<T, Tx>` | `Durable<T>` plus `local(name, fn: (tx: Tx) => R)`. `fn` runs synchronously inside the transaction that records its result, so a write to the store's own database happens exactly once, and a replay returns the record without calling `fn`. A throw from `fn` rolls back and counts as the message's attempt. A promise returned from `fn` is refused. Make calls and casts after it, never inside it. |
 | `DurableOpts<T, Args>` | Below. |
-| `DurableCall` | `{ readonly callId: string; readonly reply: (res: never) => void }`: a call a durable process accepts carries its own id. |
+| `DurableCall` | `{ readonly callId: string; readonly reply: (res: never) => void }`: a call a durable process accepts carries its own id. Only the first `reply` in a message counts. A dead-lettered call's caller rejects with the handler's error, even if the handler replied first. A call `self.latest()` passes over rejects with `call dropped`, once the commit that skipped it lands. |
 | `Store` | The storage port, eight methods, below. |
+| `TransactionalStore<Tx>` | `Store & { stepTx(key, epoch, seq, index, name, fn: (tx: Tx) => Json): Promise<Json> }`. In one transaction, `stepTx` refuses a stale epoch with `Fenced` before calling `fn`, and returns an existing record at (`seq`, `index`) without calling `fn`. Otherwise it calls `fn` once and records its result. If `fn` throws, or its result cannot be recorded, nothing it wrote lands, and a throw rejects with `fn`'s own error. |
 | `Loaded` | `{ snapshot: Json \| undefined; version: number; cursor: number; epoch: number }`: what `load` returns. |
 | `Logged` | `{ seq: number; msg: Json; callId?: string }`: one journaled message. |
 | `StepRecord` | `{ index: number; name: string; result: Json }`: one recorded effect; negative indices record failed attempts. |
 | `Commit` | `{ snapshot: Json \| undefined; version: number; cursor: number; results: [string, Json][]; dead?: DeadLetter }`: one message's acknowledgement. |
 | `DeadLetter` | `Logged & { error: string }`: a message given up on, with its last failure. |
-| `MemoryStore` | `Store & { keys(): number; dead(key): DeadLetter[]; prune(before: number): void }`: a key count for reclamation tests, a key's dead letters, and a retention sweep that forgets answers committed before `before`. |
+| `MemoryStore` | `Store & { keys(): number; dead(key): DeadLetter[]; wake(key): number \| undefined; prune(before: number): void }`: a key count for reclamation tests, a key's dead letters, when a key next comes due (undefined if it has no wake time), and a retention sweep that forgets answers committed before `before`. |
+| `MemoryTxStore` | `MemoryStore & TransactionalStore<MemoryTx> & { table(name): Map<string, Json> }`: `table` reads a table's committed rows, outside any transaction. |
+| `MemoryTx` | `{ get(table, id): Json \| undefined; set(table, id, row: Json): void; delete(table, id): void; rows(table): [string, Json][] }`: reads inside the transaction see its own writes, and rows are stored as copies. |
 | `Scheduler` | `Disposable & { tick(): Promise<string[]> }`: `tick` runs one pass now and resolves with the keys it woke; disposing stops the passes. |
 | `SchedulerOpts` | Below. |
 | `ConformanceStore` | `Store & { dead(key): DeadLetter[] \| Promise<…>; prune(before: number): void \| Promise<void> }`: what the conformance suite needs beyond the port. |
+| `TxHarness<Tx>` | `{ store: TransactionalStore<Tx>; put(tx: Tx, id: string, value: number): void; get(id: string): number \| undefined \| Promise<…> }`: how the transactional suite writes one row inside a step and reads it back as committed. |
 | `ConformanceTest` | `{ describe, it, expect }`: the subset of a test runner the suite calls (`expect(x).toBe`, `.toStrictEqual`). |
 
 `DurableOpts<T, Args>`:
@@ -281,6 +292,7 @@ change nothing and reject with `Fenced` if the key has been claimed since;
 | `putStep` | `(key, epoch, seq, index, name, result: Json, wakeAt?: number) => Promise<void>` | Record one completed effect, or a failed attempt, of message `seq`. With `wakeAt`, the key is also due at that time, replacing any earlier wake. |
 | `steps` | `(key, seq) => Promise<StepRecord[]>` | What is already recorded for that message. |
 | `commit` | `(key, epoch, commit: Commit) => Promise<void>` | Acknowledge one message: snapshot, version, cursor, answers, and any dead letter land together or not at all, with the key's wake time moved to `commit.wakeAt` if messages remain past the cursor, and cleared if none do. |
+| `stepTx` | `(key, epoch, seq, index, name, fn: (tx: Tx) => Json) => Promise<Json>` | `TransactionalStore` only: run `fn` and record its result in one transaction (see `TransactionalStore` above). |
 | `result` | `(key, callId) => Promise<Json \| undefined>` | The answer already given to that call, if any. |
 | `due` | `(now: number, until: number, limit: number) => Promise<string[]>` | Up to `limit` keys whose wake time is at or before `now`, earliest first; in the same operation each one's wake time moves to `until` (a lease). |
 
@@ -290,21 +302,23 @@ The Node WebSocket host. [Hosting safely](hosting.md) is the guide.
 
 | export | signature | what it does |
 |---|---|---|
-| `serve` | `serve<S>(defs: S, opts?: ServeOpts<S>)` → `Promise<HostHandle<S>>` | Hosts a registry over WebSockets; resolves once listening. Each connection is its own `expose` session. `GET /schema` serves `{ protocol, names }`. |
+| `serve` | `serve<S>(defs: S, opts?: ServeOpts<S>)` → `Promise<HostHandle<S>>` | Hosts a registry over WebSockets; resolves once listening, or at once when given a `server` to share. Each connection is its own `expose` session. `GET /schema` serves `{ protocol, names }`. |
 | `ServeOpts<S>` | type | See below. |
 | `OriginPolicy` | `(origin: string \| undefined, request) => boolean \| Promise<boolean>` | A callback form of `allowedOrigins`. |
 | `RateLimit` | `{ max: number; perMs: number; burst?: number }` | A token bucket: `max` tokens per `perMs`, up to `burst` (default `max`) at once. |
-| `HostHandle<S>` | `{ registry, port, url, sessions(), close() }` | The running host; `registry` is host-side access to the same processes. |
+| `HostHandle<S>` | `{ registry, port, url, sessions(), close() }` | The running host; `registry` is host-side access to the same processes. `port` and `url` are read from the bound address (and throw until a shared server listens). `close()` disposes every process the host spawned and leaves a shared server listening. |
 
 | option | default | meaning |
 |---|---|---|
-| `port` | `0` (ephemeral) | TCP port. |
+| `port` | `0` (ephemeral) | TCP port. Not with `server`. |
+| `host` | `'127.0.0.1'` | The interface to listen on; `'0.0.0.0'` or `'::'` for every interface. Not with `server`. |
+| `server` | none | An existing `http` or `https` server to share: the host answers its `path` upgrades and `GET /schema`, passes every other request and upgrade to the app's handlers (attach them before calling `serve`), and does not listen. |
 | `path` | `'/'` | WebSocket path. |
-| `allowedOrigins` | any origin | Array of origins, or an `OriginPolicy`. An array rejects clients with no `Origin`. |
+| `allowedOrigins` | loopback origins and clients with no `Origin` | Array of origins, or an `OriginPolicy`. An array rejects clients with no `Origin`. |
 | `authorize` | allow | Authenticates the schema request and the upgrade. |
 | `scope` | the shared registry | `(request, reg) => Exposable \| Promise<Exposable>`: builds the gateway each connection's lookups and messages go through, once per connection, after `authorize`. Throwing rejects the upgrade (500). |
 | `maxPayloadBytes` | 1 MiB | Larger client messages close the connection (code 1009). |
-| `maxWatchesPerConnection` | no cap | Lookups past it raise to that client. |
+| `maxWatchesPerConnection` | 1000 (`Infinity` for no cap) | Lookups past it raise to that client. |
 | `lookupRate` | `{ max: 100, perMs: 10_000, burst: 500 }` | Token bucket for one client's lookups (its scope's `principal`, else its remote address), kept across its reconnects; one with no token left raises to that client. |
 | `totalLookupRate` | `{ max: 1_000, perMs: 1_000, burst: 10_000 }` | The same bucket shared by every connection; one past it raises `host lookup rate exceeded`. |
 | `maxEntries` | 10 000 | Registry cap: past it the least recently looked-up unwatched entries are disposed. `Infinity` for no cap. |
@@ -313,8 +327,9 @@ The Node WebSocket host. [Hosting safely](hosting.md) is the guide.
 
 Each connection is a principal: the one its `scope` gateway names, or else a
 fresh random one, so call ids are always namespaced per connection. `serve`
-throws at once on a negative or non-finite `heartbeatMs`, a non-integer
-`maxWatchesPerConnection`, a malformed `lookupRate` or `totalLookupRate`, a
+throws at once on a `port` outside 0–65535, an empty `host`, `port` or `host`
+together with `server`, a negative or non-finite `heartbeatMs`, a
+`maxWatchesPerConnection` that is neither a non-negative integer nor `Infinity`, a malformed `lookupRate` or `totalLookupRate`, a
 non-positive `maxBufferedBytes`, or a `maxEntries` that is neither a positive
 integer nor `Infinity`.
 

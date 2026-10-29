@@ -38,6 +38,13 @@ runs `untracked`, so bindings inside the items it builds are independent
 effects owned by those items, not by the region. A region re-run therefore
 never tears down the bindings of the items it keeps.
 
+Those bindings still *follow* the region's binding (see
+[graph.md](graph.md#followers-ordered-not-owned)): when a row and the region
+above it wake in the same flush, the region runs first, whatever order their
+wakes arrived in. So a removed row's bindings are disposed before they can
+run, and a row that stays runs each binding once, through the rebind, instead
+of once for its wake and again for the rebind.
+
 A function in an attribute position (other than `on*`) is a binding: one
 per attribute, stored in the element's `fx` map by name.
 
@@ -168,6 +175,13 @@ unmounts.
   disagree about attribute order or property timing.
 - `region.apply` runs untracked. Tracking there would make a region's effect
   depend on everything its items read.
+- A removed row gets no write. Its bindings follow the region's binding, so
+  the region runs first in the flush and disposes them; they never run against
+  the state that removed them, even when a shared derive above the list wakes
+  every row before the region's own read wakes the region.
+  `packages/dom/test/render.test.ts` "a removed row" pins zero writes and zero
+  runs; the removal budgets in `examples/charts/charts.test.ts` count no
+  write on a leaving mark.
 - Moves only touch nodes outside the kept subsequence; inserting a kept node
   would still be correct but would break the move-count tests.
 - `dropHandlers(el)` on dispose is what makes a disposed element's listener

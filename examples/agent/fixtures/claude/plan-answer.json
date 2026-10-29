@@ -1,0 +1,14 @@
+{
+  "id": "msg_01HandWrittenPlanAnswer",
+  "type": "message",
+  "role": "assistant",
+  "model": "claude-opus-5-5",
+  "content": [
+    { "type": "thinking", "thinking": "", "signature": "EqQBCkYIBxgCKkDhandwrittenfixturesignature" },
+    { "type": "text", "text": "2 + 3 * 4 = 14." }
+  ],
+  "stop_reason": "end_turn",
+  "stop_sequence": null,
+  "stop_details": null,
+  "usage": { "input_tokens": 470, "output_tokens": 21, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0 }
+}

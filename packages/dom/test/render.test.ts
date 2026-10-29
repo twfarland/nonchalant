@@ -2,11 +2,11 @@
 //
 // The sink's update paths: rebinding fresh closures without churn, skipping
 // writes the DOM already holds, property ordering, bulk clears, authoring
-// lints, attribute-level injection, exit accessibility, and the in-place
-// replacement and failure paths.
+// lints, attribute-level injection, exit accessibility, removed rows, and the
+// in-place replacement and failure paths.
 
 import { describe, it, expect, vi, afterEach } from 'vitest'
-import { cell, flush, mount as coreMount } from '@nonchalant/core'
+import { cell, derive, flush, mount as coreMount } from '@nonchalant/core'
 import type { Process, VNode } from '@nonchalant/core'
 import { h, mount, domSink, onRenderError } from '@nonchalant/dom'
 import { a, button, div, form, img, input, li, option, select, span, ul } from '@nonchalant/dom/tags'
@@ -300,6 +300,57 @@ describe('exit transitions and accessibility', () => {
     await tick()
     expect(root.querySelectorAll('li').length).toBe(1)
     expect(reports).toEqual(['exit hook threw; removing immediately'])
+  })
+})
+
+describe('a removed row', () => {
+  type Table = { ids: number[]; byId: Record<number, { x: number }> }
+
+  // A shared derive read above the list wakes every row before the hole's own
+  // read does, so the rows are queued ahead of the hole that removes one.
+  const table = (): { t: Process<Table, Table>; runs: Map<number, number>; root: HTMLElement } => {
+    const root = container()
+    const t = cell<Table>({ ids: [1, 2, 3], byId: { 1: { x: 10 }, 2: { x: 20 }, 3: { x: 30 } } })
+    const total = derive(() => t().ids.reduce((sum, id) => sum + (t().byId[id]?.x ?? 0), 0))
+    const runs = new Map<number, number>()
+    const run = (id: number): void => void runs.set(id, (runs.get(id) ?? 0) + 1)
+    mount(root, div({},
+      span({ class: 'total' }, () => String(total())),
+      ul({}, () => t().ids.map((id) =>
+        li({ key: id, 'data-x': () => (run(id), `${t().byId[id]?.x ?? 0}/${total()}`) },
+          () => (run(id), String(t().byId[id]?.x ?? 0)))))))
+    return { t, runs, root }
+  }
+
+  const without = (t: Table, id: number): Table => {
+    const { [id]: _gone, ...byId } = t.byId
+    return { ids: t.ids.filter((x) => x !== id), byId }
+  }
+
+  it('gets no attribute or text write, and its bindings run zero times, once its id is removed', async () => {
+    const { t, runs, root } = table()
+    const leaving = root.querySelectorAll('li')[1]!
+    const text = leaving.firstChild as Text
+    const attrs = spyMethod(Element.prototype, 'setAttribute')
+    const texts = spySetter(CharacterData.prototype, 'data')
+    runs.clear()
+    t.cast(without(t(), 2))
+    await tick()
+    expect(leaving.isConnected).toBe(false)
+    expect(attrs.filter(([el]) => el === leaving)).toEqual([])
+    expect(texts).toEqual(['40']) // the total's, and nothing from the rows
+    expect(text.data).toBe('20')
+    expect(runs.get(2)).toBe(undefined)
+  })
+
+  it('leaves each row that stays running each of its two bindings once, through the hole that rebinds it', async () => {
+    const { t, runs, root } = table()
+    runs.clear()
+    t.cast(without(t(), 2))
+    await tick()
+    expect([...root.querySelectorAll('li')].map((li) => li.getAttribute('data-x'))).toEqual(['10/40', '30/40'])
+    expect(root.querySelector('.total')!.textContent).toBe('40')
+    expect(runs).toEqual(new Map([[1, 2], [3, 2]]))
   })
 })
 

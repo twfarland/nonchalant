@@ -1,23 +1,33 @@
 # Hosting safely
 
-`@nonchalant/host` is open by default so local examples and trusted networks
-need no setup. Do not treat that default as a deployment policy. A public host
-should normally set both an origin policy and an authorization function:
+`@nonchalant/host` defaults to a local app: it listens on loopback only, accepts
+browser pages served from this machine only, and asks for no credentials. A
+local example needs no setup, and a host that has not been configured cannot
+be reached from the network. Do not treat that default as a deployment policy.
+A host that other machines reach should set the interface it listens on, an
+origin policy, and an authorization function:
 
 ```ts nocheck
 import { serve } from '@nonchalant/host'
 
 const host = await serve(definitions, {
   port: 4321,
+  host: '0.0.0.0',
   allowedOrigins: ['https://app.example'],
   authorize: async (request) => Boolean(await sessionFromRequest(request)),
 })
 ```
 
-`allowedOrigins` checks the WebSocket handshake's `Origin` header. An array is
-appropriate for browser-only applications and rejects clients that omit the
-header. A callback receives `undefined` for clients without an origin, which
-lets you make an explicit decision for command-line, server, or native clients:
+`allowedOrigins` checks the WebSocket handshake's `Origin` header. Without it,
+the host accepts pages whose origin is a loopback address (`localhost`,
+`127.x.x.x` or `[::1]`, any port) and clients that send no `Origin` at all,
+and refuses every other site with 403. That stops a page on another site from
+opening a socket to a host on its visitor's machine. A DNS-rebinding page
+keeps its own hostname as its origin, so it fails the same check even when
+its name resolves to `127.0.0.1`. An array is appropriate for browser-only
+applications and rejects clients that omit the header. A callback receives
+`undefined` for clients without an origin, which lets you make an explicit
+decision for command-line, server, or native clients:
 
 ```ts nocheck
 allowedOrigins: (origin, request) =>
@@ -141,7 +151,10 @@ under.
 The host applies these per connection, or per client where noted:
 
 - `maxWatchesPerConnection` caps the number of refs a connection may watch;
-  lookups beyond the cap return an error. Omit it for no cap.
+  lookups beyond the cap return an error. The default is 1000, above the
+  lookup burst, so a page load fits; pass `Infinity` for no cap. Watched
+  entries are never evicted, so without a cap one connection could hold
+  processes open at the lookup rate for as long as it stays connected.
 - `lookupRate` caps how fast one client may look processes up. Each
   distinct lookup may spawn a process, so without a rate a client could fill
   the registry by looking up `cart` with a thousand different arguments.
@@ -192,18 +205,140 @@ limit multiplies with the number of connections:
   and a sleeping one comes back when a `scheduler` wakes it (see
   [Processes on the server](server.md)). Pass `Infinity` for no cap.
 
-`packages/host/test/host.test.ts` checks the burst default, that reconnecting
-does not refill a client's bucket, that principals sharing an address keep
-separate buckets, the shared bucket across several connections, and the
-registry cap; `packages/host/test/units.test.ts` checks the bucket arithmetic
-and the client table on their own.
+`packages/host/test/host.test.ts` checks the burst default, the watch cap
+default, that reconnecting does not refill a client's bucket, that principals
+sharing an address keep separate buckets, the shared bucket across several
+connections, and the registry cap; `packages/host/test/units.test.ts` checks
+the bucket arithmetic and the client table on their own.
 
-For an internet-facing service, also terminate TLS (`wss://`), set request and
-connection limits at the reverse proxy, keep `maxPayloadBytes` appropriate for
-the application, and log rejected handshakes without logging credentials. The
-host defaults incoming payloads to 1 MiB and closes an oversized connection
-with WebSocket code 1009.
+`close()` ends every session and disposes every process in the host's
+registry, so no eviction timer outlives the host (`close disposes every
+process the host spawned, eviction timers and all`).
+
+## Binding
+
+`host` is the interface the host listens on, and it defaults to `'127.0.0.1'`:
+only programs on the same machine can connect, including a reverse proxy
+there. Set it when something else must reach the host: `'0.0.0.0'` (every IPv4
+interface) or `'::'` (every interface, IPv4 too on most systems) inside a
+container or behind a proxy on another machine, or one interface's address to
+serve on that network alone. `host.url` and `host.port` are read from the
+address the server actually bound, with an IPv6 address in brackets, so
+`'localhost'` reports whichever of `127.0.0.1` or `[::1]` it resolved to. A
+port that is already taken rejects `serve` with `EADDRINUSE`.
+`host.test.ts` checks each of these (the `binding` tests), including that the
+default is unreachable from the machine's network address.
+
+To serve the socket from the app's own HTTP or HTTPS server, on the same port
+as its pages and API, pass the server instead of a port:
+
+<!-- ts-prelude
+import { define } from '@nonchalant/core'
+import type { Cast, Proc } from '@nonchalant/core'
+declare const room: Proc<{ lines: string[] }, Cast<{ type: 'post'; text: string }>, { name: string }>
+const definitions = { room: define(room) }
+declare function hasSession(cookie: string | undefined): Promise<boolean>
+-->
+```ts
+import { readFileSync } from 'node:fs'
+import { createServer } from 'node:https'
+import { serve } from '@nonchalant/host'
+
+const app = createServer(
+  { key: readFileSync('tls/key.pem'), cert: readFileSync('tls/cert.pem') },
+  (_req, res) => res.end('the app'), // attach the app's handlers before serve
+)
+app.listen(443, '0.0.0.0')
+
+const host = await serve(definitions, {
+  server: app,
+  path: '/live',
+  allowedOrigins: ['https://app.example'],
+  authorize: (request) => hasSession(request.headers.cookie),
+})
+```
+
+With `server`, the host stands in front of the app's `request` and `upgrade`
+handlers: it answers `GET /schema` and WebSocket upgrades on `path` and passes
+every other request and upgrade to them, so neither sees the host's traffic.
+Its upgrades still pass the same path, origin and authorization checks. The
+app binds the server, so `port` and `host` are refused alongside `server`, and
+`serve` resolves at once, before the server need be listening; `host.url`
+throws until it is. `close()` removes only what `serve` attached and ends its
+sessions, and leaves the app's server listening with its own handlers. A
+handler the app attaches after `serve` would receive the host's traffic as
+well, so attach them first. `host.test.ts` checks this (the `sharing an app
+server` tests).
+
+For an internet-facing service, also terminate TLS (`wss://`), at the reverse
+proxy or with an HTTPS `server` as above; set request and connection limits at
+the reverse proxy; keep `maxPayloadBytes` appropriate for the application; and
+log rejected handshakes without logging credentials. The host defaults incoming
+payloads to 1 MiB and closes an oversized connection with WebSocket code 1009.
 
 `examples/shared-cart/server.ts` and `examples/chat/server.ts` put all of this
 together: an origin policy, a token or handshake-derived identity, a scope that
 supplies arguments, an `admit` that validates every message, and a principal.
+
+## Threat model
+
+The host stands between untrusted clients and the processes in a registry.
+What a client controls: whether and from where it connects, the handshake's
+headers and URL, and every frame after it (lookup names and arguments, cast and
+call messages, `callId`s, and how fast it reads). What the host must keep:
+other users' processes out of its reach, the processes it may reach alive, and
+the host's own memory and event loop. Each layer, with its default and the
+test that enforces it:
+
+| layer | default | what it stops | enforced by |
+|---|---|---|---|
+| `host` | `'127.0.0.1'` | Connections from any other machine. | `host.test.ts`: `listens on loopback only by default, and url names the bound address` |
+| `allowedOrigins` | loopback pages and no-Origin clients | A page on another site (or a rebinding one) opening a socket from its visitor's browser. | `host.test.ts`: `with no allowedOrigins, accepts loopback pages and clients without an Origin, and refuses other sites`; `units.test.ts`: `loopbackOrigin` |
+| `authorize` | none | Connections and `GET /schema` without a credential. A throwing `authorize` is a 500, and a client that drops mid-check cannot crash the host. | `host.test.ts`: `checks browser origins and authorization before accepting a connection`, `an authorize that throws is a 500 …`, `a client that resets its socket while authorize is pending does not crash the host` |
+| `scope` | every connection shares the registry | A client naming another user's process: the server chooses the arguments. | `host.test.ts`: `scope gives each connection its own lookup gateway closed over the request` |
+| message check and `admit` | objects with a string `type` only; no `admit` | A malformed message crashing a process everyone watches; a client stamping facts (a sender) it must not choose. | `packages/wire/test/wire.edges.test.ts`: `a message that is not an object with a string type never reaches the process`, `admit refuses a malformed message …`, `admit can replace a message …` |
+| `principal` | a random one per connection | One client reading or colliding with another's durable call answers by reusing a `callId`. | `host.test.ts`: `client callIds are namespaced per connection unless scope names a principal` |
+| `lookupRate`, `totalLookupRate` | 100 per 10 s (burst 500) per client; 1000 per s (burst 10 000) in all | A client, or many, filling the registry with spawns. | `host.test.ts`: `the default per-connection burst …`, `reconnecting does not refill …`, `totalLookupRate bounds …` |
+| `maxWatchesPerConnection` | 1000 | One connection pinning processes open without bound. | `host.test.ts`: `caps a connection at 1000 watched refs by default; the 1001st raises` |
+| `maxEntries` | 10 000 | Unwatched processes accumulating. | `host.test.ts`: `maxEntries evicts the least recently looked-up unwatched entry` |
+| `maxPayloadBytes` | 1 MiB | One frame exhausting memory on the way in. | `host.test.ts`: `a message over maxPayloadBytes closes the connection with 1009` |
+| `maxBufferedBytes` | 8 MiB | A client that stops reading growing the host's outbound queue. | `host.test.ts`: `a client that stops reading is terminated …` |
+| `heartbeatMs` | 30 s | Half-open connections holding watches. | `host.test.ts`: `heartbeat leaves responsive connections alone and reclaims half-open ones` |
+
+What the host does not do, and where it belongs:
+
+- It does not cap the number of connections or handshakes. Each idle
+  connection costs a session and a heartbeat timer. Limit connections per
+  client address at the reverse proxy or load balancer.
+- It does not time out `authorize` or `scope`. A socket waits for as long as
+  they take, so give a session lookup its own timeout.
+- It knows no identities. An address-keyed lookup bucket behind a proxy is
+  shared by everyone, so return a `principal` from `scope` there.
+- Loopback is not a user boundary. On a machine shared by several users, any
+  of them can connect to a loopback host; set `authorize` there too.
+- `GET /schema` lists the definition names to anyone who passes `authorize`.
+  With no `authorize`, that is anyone who can connect.
+
+By deployment shape:
+
+- **A local app** (a dev server, a desktop app's backend). The defaults are
+  the policy: loopback only, loopback pages only. Set `authorize` if the
+  machine has other users or the processes hold anything private.
+- **Behind a reverse proxy.** On the same machine, keep the loopback default
+  so only the proxy can connect; in a container or on another machine, set
+  `host: '0.0.0.0'` and keep the port off the public network. Set
+  `allowedOrigins` to the site's real origins (the proxy passes `Origin`
+  through), `authorize`, and a `scope` that returns a `principal`, since
+  every connection arrives from the proxy's address. TLS and connection
+  limits live at the proxy.
+- **Internet-facing, no proxy.** Set `host`, `allowedOrigins`, `authorize`,
+  and `scope` with `principal` and `admit`, as `examples/shared-cart/server.ts`
+  does. Terminate TLS with an HTTPS `server`, and bound connection counts in
+  the operating system or a firewall, since the host does not.
+
+Leaks under sustained load are measured by `bench/soak.ts`, which runs the chat
+and shared-cart hosts under synthetic client churn and samples the heap:
+
+```sh
+node --experimental-strip-types --no-warnings --expose-gc --conditions=source bench/soak.ts --duration 24h
+```
