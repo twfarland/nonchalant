@@ -23,7 +23,7 @@
 // Collaborators: the mailbox (`mailbox.ts`), ambient ownership (`scope.ts`),
 // reply bookkeeping (`calls.ts`), the observation slots (`instrument.ts`).
 
-import { source, untracked } from './graph.ts'
+import { detached, source, untracked } from './graph.ts'
 import { iterate, NONE } from './iterate.ts'
 import { reconcile, type Json } from './reconcile.ts'
 import { Mailbox, selfFor } from './mailbox.ts'
@@ -184,7 +184,7 @@ export function spawnProcess<T, In, A>(
 
   // scope window: body code runs synchronously inside this call until its
   // first await/yield — spawns in that window attach to this process
-  const step = (g: AsyncGenerator<T>): Promise<IteratorResult<T>> => withScope(core, () => g.next())
+  const step = (g: AsyncGenerator<T>): Promise<IteratorResult<T>> => withScope(core, () => detached(() => g.next()))
 
   const publish = (value: T): void => {
     if (phase !== 'running') return
@@ -231,7 +231,9 @@ export function spawnProcess<T, In, A>(
       controller = new AbortController()
       try {
         // inside the try: a throw while binding the parameters is a crash
-        const g = (gen = proc(selfFor(mailbox, { signal: controller.signal, cast: post, spawn: spawnFor(restarts), busy }), args))
+        const self = selfFor(mailbox, { signal: controller.signal, cast: post, spawn: spawnFor(restarts), busy })
+        // parameter defaults run at the call, so it is body code too
+        const g = (gen = detached(() => proc(self, args)))
         for (let r = await step(g); !r.done; r = await step(g)) publish(r.value)
         if (phase === 'running') transition('done', { pending: false })
       } catch (err) {
@@ -266,7 +268,7 @@ export function spawnProcess<T, In, A>(
     mailbox.close((resolveTakers) => resumeWithin(core, resolveTakers))
     controller.abort()
     // 2. finally blocks run; 3. drive() then disposes children
-    void withScope(core, () => gen!.return(undefined as never)).catch(() => {})
+    void withScope(core, () => detached(() => gen!.return(undefined as never))).catch(() => {})
   }
 
   completion = drive()

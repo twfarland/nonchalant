@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { drain, enqueue, schedule } from '../src/queue.ts'
+import { drain, enqueue, QUEUED, schedule } from '../src/queue.ts'
 import { WATCHING, type Link, type ReactiveNode } from '../src/system.ts'
 
 type Fake = ReactiveNode & { name: string }
@@ -34,7 +34,14 @@ describe('enqueue', () => {
     enqueue(leaf)
     drain(runLog(log))
     expect(log).toEqual(['root', 'mid', 'leaf'])
-    expect([root.flags, mid.flags, leaf.flags]).toEqual([0, 0, 0])
+    expect([root.flags, mid.flags, leaf.flags]).toEqual([QUEUED, QUEUED, QUEUED])
+  })
+
+  it('marks every queued effect QUEUED, so none reads as disposed (flags 0) while it waits', () => {
+    const a = fx('a')
+    enqueue(a)
+    expect(a.flags).toBe(QUEUED)
+    drain(() => {})
   })
 
   it('stops climbing at an owner that is already queued (WATCHING cleared)', () => {

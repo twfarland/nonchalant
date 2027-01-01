@@ -51,6 +51,11 @@ interface EffectNode extends ReactiveNode {
 interface ComputedNode<T = unknown> extends Stamped {
   value: T | undefined
   getter: (previousValue?: T) => T
+  // a getter that throws settles the node with its error: that counts as a
+  // change (dependents recompute and meet it), and every read rethrows it
+  // until a recompute succeeds — so no dirty check ever throws
+  failed: boolean
+  error: unknown
 }
 
 interface SignalNode<T = unknown> extends ReactiveNode {
@@ -147,7 +152,8 @@ export function source<T extends Json>(
 
   const read = (): T => {
     const sub = activeSub
-    if (sub === undefined) return state.snapshot as T
+    // flags 0: the reader disposed itself earlier in this run; linking now would pin it
+    if (sub === undefined || sub.flags === 0) return state.snapshot as T
     const gate = state.gates.get(sub) ?? openGate(state, sub)
     const node = gate.node
     if (node.flags & DIRTY) {
@@ -267,6 +273,8 @@ export function computed<T>(getter: (previousValue?: T) => T): ComputedHandle<T>
   const node: ComputedNode<T> = {
     value: undefined,
     getter,
+    failed: false,
+    error: undefined,
     seen: 0,
     swept: 0,
     deps: undefined,
@@ -303,7 +311,18 @@ function updateComputed<T>(c: ComputedNode<T>): boolean {
   try {
     ++cycle
     const oldValue = c.value
-    return !Object.is(oldValue, (c.value = settle(c.getter(oldValue), h)))
+    let next: T
+    try {
+      next = settle(c.getter(oldValue), h)
+    } catch (error) {
+      c.failed = true
+      c.error = error
+      return true
+    }
+    const recovered = c.failed
+    c.failed = false
+    c.error = undefined
+    return !Object.is(oldValue, (c.value = next)) || recovered
   } finally {
     activeSub = prevSub
     c.flags &= ~RECURSED_CHECK
@@ -338,6 +357,9 @@ function computedOper<T>(c: ComputedNode<T>): T {
     const h = handed
     try {
       c.value = settle(c.getter(), h)
+    } catch (error) {
+      c.failed = true
+      c.error = error
     } finally {
       activeSub = prevSub
       c.flags &= ~RECURSED_CHECK
@@ -345,11 +367,12 @@ function computedOper<T>(c: ComputedNode<T>): T {
     }
   }
   const sub = activeSub
-  if (sub !== undefined) {
+  if (sub !== undefined && sub.flags !== 0) {
     const cold = !isWatched(c)
     link(c, sub, cycle)
     if (cold && isWatched(sub)) rewatch(c, true)
   }
+  if (c.failed) throw c.error
   return c.value as T
 }
 
@@ -412,7 +435,8 @@ function run(e: EffectNode): void {
       purgeDeps(e)
     }
     requeueIfDirtied(e)
-  } else if (e.deps !== undefined) {
+  } else if (flags !== 0) {
+    // clean: queued only as the owner or leader of a woken effect
     e.flags = WATCHING | (flags & HAS_CHILD_EFFECT)
   }
 }
@@ -538,6 +562,28 @@ export function untracked<T>(fn: () => T): T {
     followStub = undefined
   }
   activeSub = undefined
+  try {
+    return fn()
+  } finally {
+    activeSub = prevSub
+    follow = prevFollow
+    followStub = prevStub
+  }
+}
+
+/**
+ * Run fn as if at top level: no active reader and nothing to follow. A process
+ * body entered from inside an effect (spawn or lookup there) runs its
+ * synchronous window here, so its reads are not the caller's and the effects
+ * and bindings it creates are neither owned by nor following the caller.
+ */
+export function detached<T>(fn: () => T): T {
+  const prevSub = activeSub
+  const prevFollow = follow
+  const prevStub = followStub
+  activeSub = undefined
+  follow = undefined
+  followStub = undefined
   try {
     return fn()
   } finally {

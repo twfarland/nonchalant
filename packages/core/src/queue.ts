@@ -6,6 +6,11 @@
 
 import { WATCHING, type ReactiveNode } from './system.ts'
 
+// Marks an effect taken out of WATCHING by the queue, so a queued effect with
+// nothing else set is never mistaken for a disposed one (flags 0). Outside
+// system.ts's flag range, like graph.ts's HAS_CHILD_EFFECT; run clears it.
+export const QUEUED = 128
+
 const queued: (ReactiveNode | undefined)[] = []
 let notifyIndex = 0
 let queuedLength = 0
@@ -19,7 +24,7 @@ export function enqueue(node: ReactiveNode): void {
   let e: ReactiveNode | undefined = node
   do {
     queued[insertIndex++] = e
-    e.flags &= ~WATCHING
+    e.flags = (e.flags & ~WATCHING) | QUEUED
     e = e.subs?.sub
   } while (e !== undefined && e.flags & WATCHING)
   queuedLength = insertIndex

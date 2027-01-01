@@ -213,6 +213,16 @@ it knows nothing of what an effect is:
   microtask is scheduled.
 - One effect throwing must not strand the effects queued behind it: `drain`
   catches per effect, runs them all, and rethrows the first error afterwards.
+- Queueing clears an effect's `WATCHING` bit and sets `QUEUED` (128, outside
+  system.ts's range): an owner or leader queued only for ordering may have no
+  other bit set, and flags 0 means disposed. `run` clears `QUEUED` either way,
+  restoring `WATCHING` on a clean pass.
+
+A computed whose getter throws settles with the error instead of a value:
+`updateComputed` records it, reports a change, and every read rethrows it
+until a recompute succeeds. So a dirty check never throws — an effect reading
+a failing derive re-runs and meets the error in its own body — and a reader
+links even when its first read throws (`graph.errors.test.ts`).
 
 `queue.test.ts` pins each of these, and the parents-first order below, over
 fake effect nodes.

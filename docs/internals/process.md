@@ -100,7 +100,12 @@ in-flight call is registered in `pendingCalls` keyed by its message object, so
 dropping that object rejects its promise (`rejectDropped` in `calls.ts`).
 
 `close()` resolves parked takers as done and drops the queue, ending the
-generator's `for await` and rejecting every call still queued. It takes an
+generator's `for await` and rejecting every call still queued. Calls the body
+already took stay answerable while it unwinds — a durable body releases an
+answer only once its commit lands, which may be after disposal — and reject
+when the body settles. So a body parked in an await that ignores
+`self.signal` keeps those calls, and `[Symbol.asyncDispose]`, waiting: thread
+the signal into every await (`process.tracking.test.ts`). It takes an
 optional wrapper around the taker resolution; disposal uses it to resume the
 body in scope (see [Ownership](#ownership)).
 
@@ -129,6 +134,12 @@ must idle on its mailbox instead of returning.
 The call `proc(self, args)` sits inside the loop's `try`: a throw while
 binding the generator's parameters (a destructuring default, say) is a crash
 like any other, not a process stuck at `pending` with an unhandled rejection.
+
+That call and every `step` run under `detached` (graph.ts): no active reader
+and nothing to follow. A spawn or registry lookup from inside an effect enters
+the body synchronously, and without this the body's reads would become the
+effect's dependencies and its effects the effect's children, disposed on the
+caller's next run (`process.tracking.test.ts`).
 
 **Every exit from `running` goes through `transition(to, meta)`**: it sets the
 phase, publishes the final metadata, and ends every open async iterator. That
@@ -172,7 +183,13 @@ set keeps it cheap; fan out in userland if you need more.
 `currentScope` is an ambient module-level pointer in `scope.ts`. `step()` sets
 it only around a resumption, through `withScope`:
 
-```ts nocheck
+<!-- ts-prelude
+type ProcessCore = { children: Set<ProcessCore> }
+type T = unknown
+declare let currentScope: ProcessCore | null
+declare const core: ProcessCore
+-->
+```ts
 export function withScope<T>(scope: ProcessCore | null, fn: () => T): T {
   const prev = currentScope
   currentScope = scope
