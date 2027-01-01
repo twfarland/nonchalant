@@ -22,7 +22,7 @@
 </main>
 <aside class="explain">
 <h2>How it works</h2>
-<p>Each drag is a process: spawned on pointerdown, yielding offsets, disposed on pointerup. The gesture's whole footprint — its subscription included — ends when it does; nothing about it is global.</p>
+<p>Each drag is its own process: spawned on pointerdown, yielding offsets as the pointer moves, and disposed on pointerup. Everything the gesture set up, its subscription included, ends when it does, and nothing about it is global.</p>
 <pre><code><span class="k">const</span> gesture = spawn(<span class="k">async</span> <span class="k">function</span>* (self: Self&lt;PointerEvent&gt;) {
   <span class="k">for</span> <span class="k">await</span> (<span class="k">const</span> move <span class="k">of</span> self)
     <span class="k">yield</span> { dx: move.clientX - down.clientX, dy: move.clientY - down.clientY }

@@ -18,7 +18,7 @@
 </main>
 <aside class="explain">
 <h2>How it works</h2>
-<p>The physics is verbatim from the classic Elm-architecture demo. The input handling is the point: arrows are <em>state</em> inside the process and only ticks step the world — holding a key down re-casts the same arrows and moves nothing, so the classic key-repeat double-step cannot happen (it's regression-tested).</p>
+<p>The physics is taken verbatim from the classic Elm-architecture demo; the interesting part is the input. Arrows are <em>state</em> inside the process, and only ticks move the world forward. Holding a key down re-sends the same arrows and moves nothing, so the classic key-repeat double-step can't happen (a regression test makes sure of it).</p>
 <pre><code><span class="k">for</span> <span class="k">await</span> (<span class="k">const</span> msg <span class="k">of</span> self) {
   <span class="k">switch</span> (msg.<span class="k">type</span>) {
     <span class="k">case</span> <span class="s">'arrows'</span>:
@@ -30,7 +30,7 @@
       <span class="k">break</span>
   }
 }</code></pre>
-<p>The view yields <strong>once</strong>; two attribute bindings (position style, sprite src) carry every frame. CI asserts the budgets: one view yield total, at most 3 DOM writes per frame, zero node churn — <code>mario.golden.test.ts</code>.</p>
+<p>The view yields <strong>once</strong>. After that, two attribute bindings, the position style and the sprite's <code>src</code>, carry every frame. CI holds it to exactly that: one view yield in total, at most 2 DOM writes per frame, and no nodes created or removed (<code>mario.golden.test.ts</code>).</p>
 </aside>
 </div>
 <script type="module" src="./main.ts"></script>

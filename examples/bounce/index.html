@@ -14,7 +14,7 @@
 </main>
 <aside class="explain">
 <h2>How it works</h2>
-<p>One physics process, two renderers reading the same yields. The left panel is the DOM sink — keyed divs with style bindings. The right is a canvas redrawn by one tracked effect. Retargeting isn't a feature; a renderer is just another reader.</p>
+<p>One physics process, read by two renderers. The left panel is the DOM renderer: keyed divs with style bindings. The right is a canvas, redrawn by a single tracked effect. Supporting the second one took nothing special, because a renderer is just another reader of the same yields.</p>
 <pre><code><span class="c">// the canvas "sink" is one effect</span>
 effect(() =&gt; {
   <span class="k">const</span> { balls } = sim()

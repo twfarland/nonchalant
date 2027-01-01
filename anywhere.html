@@ -30,7 +30,7 @@
 <header class="mast sub" id="top">
   <div class="eyebrow">Run anywhere</div>
   <h1>Run it anywhere</h1>
-  <p class="deck">A process doesn't know where it runs. Move it into a worker, another tab, or a server, and the code that uses it stays the same.</p>
+  <p class="deck">A process doesn't know or care where it runs. Move it into a worker, another tab, or a server, and the code that uses it stays exactly as it was.</p>
   <ol class="toc">
     <li><a href="#one-line">One line changes</a></li>
     <li><a href="#worker">A Web Worker</a></li>
@@ -44,7 +44,7 @@
 <section id="one-line">
   <div class="sec-head"><span class="sec-num">01</span><h2>One line changes</h2></div>
 
-  <p>The <a href="./guide.html#registry">guide</a> ended with the registry: <code>lookup(name, args)</code> gets or starts a process by name. A registry can also be served from somewhere else, such as a Web Worker, another tab, or a server, and reached through a <strong>connection</strong>. A connection has the same <code>lookup</code>, so choosing where state lives takes one line:</p>
+  <p>The <a href="./guide.html#registry">guide</a> ended with the registry: <code>lookup(name, args)</code> gets or starts a process by name. A registry can also be served from somewhere else, such as a Web Worker, another tab, or a server, and reached through a <strong>connection</strong>. A connection has the same <code>lookup</code>, so deciding where state lives comes down to one line:</p>
 
 <pre><code data-ts>
 const shop = registry({ cart: define(cart) })                        // this tab
@@ -53,7 +53,7 @@ const shop = connect&lt;Shop&gt;(broadcastChannelTransport('shop'))        // an
 const shop = connect&lt;Shop&gt;(webSocketTransport('wss://…'))            // another machine
 </code></pre>
 
-  <p>A <strong>transport</strong> is anything that carries messages in order: a worker port, a <code>BroadcastChannel</code> between tabs, or a WebSocket. Everything that uses <code>shop</code> stays the same:</p>
+  <p>A <strong>transport</strong> is anything that carries messages in order: a worker port, a <code>BroadcastChannel</code> between tabs, or a WebSocket. Whichever you pick, everything that uses <code>shop</code> carries on unchanged:</p>
 
   <div class="scroll">
   <table>
@@ -70,13 +70,13 @@ const shop = connect&lt;Shop&gt;(webSocketTransport('wss://…'))            // 
 
   <h3>What does change</h3>
 
-  <p>Two things. Values that cross a connection must be JSON: objects, arrays, strings, numbers, booleans, and <code>null</code>. A <code>Date</code> or a class instance works locally but doesn't survive the trip. And calls can now fail or arrive late for reasons that have nothing to do with the process, so handle the rejection.</p>
+  <p>Just two things. Values that cross a connection must be JSON: objects, arrays, strings, numbers, booleans, and <code>null</code>. A <code>Date</code> or a class instance works locally but doesn't survive the trip. And a call can now fail or arrive late for reasons that have nothing to do with the process, such as a dropped network, so give its rejection somewhere to go.</p>
 </section>
 
 <section id="worker">
   <div class="sec-head"><span class="sec-num">02</span><h2>A Web Worker</h2></div>
 
-  <p>A long computation on the main thread freezes the page. Moving its process into a worker keeps the page responsive without changing how the page reads it. Inside the worker, serving a registry takes one line after the imports:</p>
+  <p>A long computation on the main thread freezes the page. Move its process into a worker and the page stays responsive, with no change to how the page reads it. Inside the worker, serving a registry takes one line after the imports:</p>
 
 <pre><code data-ts>
 import { define, registry } from '@nonchalant/core'
@@ -86,7 +86,7 @@ import { primes } from './primes.ts'
 expose(registry({ primes: define(primes) }), portTransport(workerEndpoint()))
 </code></pre>
 
-  <p>The demo gives the worker deliberately heavy work: testing numbers above a trillion for primality, in 30&nbsp;ms batches. The hand beside it is animated by the page's own thread, and keeps sweeping smoothly while the worker grinds.</p>
+  <p>The demo gives the worker deliberately heavy work: testing numbers above a trillion for primality, in 30&nbsp;ms batches. The hand beside it is animated by the page's own thread, and it keeps sweeping smoothly while the worker grinds away.</p>
 
   <div class="demo" data-demo="worker">
     <div class="demo-head">
@@ -103,13 +103,13 @@ expose(registry({ primes: define(primes) }), portTransport(workerEndpoint()))
 <section id="tabs">
   <div class="sec-head"><span class="sec-num">03</span><h2>Another tab</h2></div>
 
-  <p>Open the <a href="./examples/multi-tab/">multi-tab example</a> in two tabs. They share state over a <code>BroadcastChannel</code>: one tab hosts the processes and the others connect to it. When the hosting tab closes, another one takes over. No server is involved.</p>
+  <p>Open the <a href="./examples/multi-tab/">multi-tab example</a> in two tabs. They share state over a <code>BroadcastChannel</code>: one tab hosts the processes and the others connect to it. Close the hosting tab and another quietly takes over. No server is involved at any point.</p>
 </section>
 
 <section id="server">
   <div class="sec-head"><span class="sec-num">04</span><h2>A server</h2></div>
 
-  <p>The chat example puts its rooms on a Node server. A room is a plain process that keeps the last 50 messages. It knows nothing about sockets, sessions, or servers:</p>
+  <p>The chat example puts its rooms on a Node server. A room is a plain process that keeps the last 50 messages, and it knows nothing about sockets, sessions, or servers:</p>
 
 <pre><code data-ts>
 export const room: Proc&lt;RoomState, RoomMsg, { name: string }&gt; = async function* (self) {
@@ -149,7 +149,7 @@ const conn = connect&lt;ChatSchema&gt;(webSocketTransport('ws://127.0.0.1:4322/'
 const lobby = conn.lookup('room', { name: 'lobby' })     // get-or-spawn, on the server
 </code></pre>
 
-  <p>The name and arguments are the address, so every tab that looks up <code>room</code> with <code>{ name: 'lobby' }</code> reaches the same process. The first lookup starts the room, and the registry disposes it an hour after the last tab leaves. An idle room is a suspended generator, which costs little memory, so one Node process can host many.</p>
+  <p>The name and arguments are the address, so every tab that looks up <code>room</code> with <code>{ name: 'lobby' }</code> reaches the same process. The first lookup starts the room, and the registry disposes of it an hour after the last tab leaves. You never write room-lifecycle code. An idle room is just a suspended generator, under 8&nbsp;KB of memory (<code>room-memory.test.ts</code> holds it there), so one Node process can comfortably host thousands.</p>
 
   <details class="diagram">
     <summary>Diagram: several tabs, one process per room</summary>
@@ -165,7 +165,7 @@ const lobby = conn.lookup('room', { name: 'lobby' })     // get-or-spawn, on the
   H -- "patch" --> T2</pre></div>
   </details>
 
-  <p>The <code>scope</code> function runs once per connection and decides what that connection can reach. Here it fixes the sender's nickname when the socket opens, checks the room name before any room starts, and uses <code>admit</code> to rebuild each incoming post with that nickname. <code>calls</code> says which message types are calls (a room has none), so a cast can't arrive dressed as a call. A client can't post as someone else, and a malformed message can't crash a room.</p>
+  <p>The <code>scope</code> function runs once per connection and decides what that connection can reach. Here it fixes the sender's nickname when the socket opens, checks the room name before any room starts, and uses <code>admit</code> to rebuild each incoming post with that nickname. <code>calls</code> says which message types are calls (a room has none), so a cast can't arrive dressed as a call. The room itself stays simple, and the host makes sure no client can post as someone else or crash a room with a malformed message.</p>
 
   <div class="note"><b>Try it locally.</b> The hosted site can't run a server, so run <code>pnpm chat-server</code>, then <code>pnpm dev</code>, and open <code>/examples/chat/</code> in several tabs. <code>pnpm cart-server</code> does the same for the shared cart, which switches between local and hosted with one commented line.</div>
 </section>
@@ -173,17 +173,17 @@ const lobby = conn.lookup('room', { name: 'lobby' })     // get-or-spawn, on the
 <section id="wire">
   <div class="sec-head"><span class="sec-num">05</span><h2>What crosses the connection</h2></div>
 
-  <p>The protocol has eight message types. Four go from client to host (<code>lookup</code>, <code>cast</code>, <code>call</code>, <code>exit</code>) and four come back (<code>yield</code>, <code>reply</code>, <code>done</code>, <code>raise</code>). A yield carries a <strong>patch</strong>, the paths that changed and their new values, and never HTML or code. So a message's size follows the size of the change rather than the size of the state, and rendering and local interaction stay in the browser.</p>
+  <p>The protocol is small: eight message types. Four go from client to host (<code>lookup</code>, <code>cast</code>, <code>call</code>, <code>exit</code>) and four come back (<code>yield</code>, <code>reply</code>, <code>done</code>, <code>raise</code>). A yield carries a <strong>patch</strong>, the paths that changed and their new values, and never HTML or code. So each message is as big as the change, not the state, and rendering and local interaction stay in the browser where they're fast.</p>
 
-  <p>After a disconnect, the client keeps the last value, marked stale. When the transport reconnects, it repeats its lookups and receives a full snapshot, which is diffed against what it kept, so bindings whose values didn't change stay asleep.</p>
+  <p>After a disconnect, the client keeps the last value, marked stale. When the transport reconnects, it repeats its lookups and receives a full snapshot, which is diffed against what it kept, so bindings whose values didn't change never wake up.</p>
 
-  <p>The protocol doesn't depend on JavaScript. <code>packages/wire/spec/</code> holds conformance vectors, so a host written in another language can prove it speaks the same protocol. The <a href="./docs/PROTOCOL.html">protocol document</a> has the details.</p>
+  <p>Nothing about the protocol is tied to JavaScript. <code>packages/wire/spec/</code> holds conformance vectors, so a host written in another language can prove it speaks the same protocol. The <a href="./docs/PROTOCOL.html">protocol document</a> has the details.</p>
 </section>
 
 <section id="hosting">
   <div class="sec-head"><span class="sec-num">06</span><h2>Hosting safely</h2></div>
 
-  <p>The Node host in <code>@nonchalant/host</code> is open by default so the examples need no setup. Before exposing one to the internet, configure its guards:</p>
+  <p>The Node host in <code>@nonchalant/host</code> starts with defaults that suit a local app: it listens on loopback and accepts loopback origins, so the examples run with no setup. Before putting one on the internet, configure its guards. Each one closes a specific door:</p>
 
   <div class="scroll">
   <table>
@@ -193,14 +193,14 @@ const lobby = conn.lookup('room', { name: 'lobby' })     // get-or-spawn, on the
       <tr><td><code>scope</code></td><td>A client reaching processes or data that aren't theirs. It decides, per connection, what can be looked up, and can supply the arguments itself.</td></tr>
       <tr><td><code>admit</code></td><td>Malformed or forged messages. It screens every cast and call before delivery, and can rebuild them.</td></tr>
       <tr><td><code>calls</code></td><td>A call type sent as a cast, which leaves the body no one to reply to, or a cast type sent as a call, which no case ever answers.</td></tr>
-      <tr><td><code>maxCallsPerConnection</code>, <code>messageRate</code></td><td>One client piling up unanswered calls, or flooding a process everyone shares with casts.</td></tr>
+      <tr><td><code>maxCallsPerConnection</code>, <code>callTimeoutMs</code>, <code>messageRate</code></td><td>One client piling up unanswered calls, a call no body answers, or flooding a process everyone shares with casts.</td></tr>
       <tr><td><code>lookupRate</code>, <code>totalLookupRate</code>, <code>maxWatchesPerConnection</code>, <code>maxEntries</code></td><td>One client, or many together, filling server memory by looking up endless different arguments.</td></tr>
       <tr><td><code>maxBufferedBytes</code>, <code>heartbeatMs</code>, <code>maxPayloadBytes</code></td><td>Clients that stop reading, connections that silently died, and oversized messages.</td></tr>
     </tbody>
   </table>
   </div>
 
-  <p>The set of names a host serves limits what can be looked up, but it doesn't say who is asking: authorization is up to these options and your processes. <a href="./docs/hosting.html">Hosting safely</a> covers each option in detail.</p>
+  <p>The set of names a host serves limits what can be looked up, but not who is asking; that part is up to these options and your processes. <a href="./docs/hosting.html">Hosting safely</a> covers each option in detail.</p>
 
   <a class="next" href="./server.html">
     <span class="next-label">Next</span>

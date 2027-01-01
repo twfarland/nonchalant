@@ -14,7 +14,7 @@
 </main>
 <aside class="explain">
 <h2>How it works</h2>
-<p>The constraints are derives; the button's <code>disabled</code> is a binding on the final one. Invalid dates tint their own field via a style binding.</p>
+<p>The constraints are derives, and the button's <code>disabled</code> is a binding on the last of them. An invalid date tints its own field through a style binding.</p>
 <pre><code><span class="k">const</span> bookable = derive(() =&gt;
   departOk() &amp;&amp; backOk() &amp;&amp;
   (mode() === <span class="s">'one-way flight'</span> || parse(back()) &gt;= parse(depart())))</code></pre>

@@ -28,7 +28,7 @@
 <p>Two ports, in <code>ports.ts</code>. A <code>Bus</code> publishes and subscribes; a <code>Queue</code> pushes, reserves under a lease, acknowledges, and releases. Neither mentions a process, and no process mentions a broker. <code>memory.ts</code> is the only adapter this repo ships — an adapter over SQS, Redis Streams, NATS or pg-boss is a translation of the same shapes.</p>
 
 <h2>A subscription is a process</h2>
-<p>Which is the whole trick: an external stream becomes ordinary state, so a view binds to it exactly as it binds to a counter. Subscribing happens on the way in, and the unsubscribe is the disposal.</p>
+<p>That's the key idea: an external stream becomes ordinary state, so a view binds to it exactly as it binds to a counter. It subscribes on the way in, and disposing it is the unsubscribe.</p>
 <pre><code><span class="k">const</span> stop = bus.subscribe(topic, (event) =&gt; self.cast({ <span class="k">type</span>: <span class="s">'event'</span>, text: String(event) }))
 self.signal.addEventListener(<span class="s">'abort'</span>, stop, { once: <span class="k">true</span> })
 

@@ -30,7 +30,7 @@
 <header class="mast" id="top">
   <div class="eyebrow">TypeScript &nbsp;·&nbsp; MIT &nbsp;·&nbsp; browser, worker, and server</div>
   <h1>Nonchalant</h1>
-  <p class="deck">Write application state as async generators. The page updates only where the state changed, and the same process runs in a worker, another tab, or on your server.</p>
+  <p class="deck">Application state, written as plain async generators. Your page updates exactly where something changed, and the same code runs in a worker, another tab, or on your server.</p>
   <div class="cta">
     <a class="primary" href="./guide.html">Read the guide</a>
     <a href="#demos">See it run</a>
@@ -40,25 +40,41 @@
 
 <div class="alpha" role="note">
   <span class="alpha-tag">Alpha</span>
-  <p><b>A research project, not a product.</b> Nothing is on npm, and the API and wire protocol may change without notice. Read it, run the demos, take the ideas, but don't ship it to production yet.</p>
+  <p><b>An early research project.</b> Nothing is on npm yet, and the API and wire protocol are still moving. It's here to read, run, and borrow ideas from; it isn't ready for production.</p>
 </div>
 
 <section id="why">
   <div class="sec-head"><span class="sec-num">01</span><h2>Why it exists</h2></div>
 
-  <p class="lede">A typical web app manages its state with several different tools, each with its own rules.</p>
+  <p class="lede">Most apps assemble their state from a handful of tools, each with its own rules. Nonchalant replaces them with one idea.</p>
 
-  <p>Component state lives in hooks or signals. Shared state lives in a store. Server data lives in a query cache. Live updates need a socket layer that keeps a local copy in sync, and long-running backend jobs need a workflow engine. Each has its own API, its own lifecycle, and its own ways to fail, and moving a piece of state from one to another means rewriting it.</p>
+  <p>Component state lives in hooks or signals, shared state in a store, server data in a query cache. Live updates bring a socket layer, and long-running backend work brings a workflow engine. Each has its own API, its own lifecycle, and its own ways to fail. When a piece of state outgrows the tool it started in, it gets rewritten for the next one.</p>
 
-  <p>The same bugs turn up in all of them: two clicks racing each other, a callback reading a stale value, a dependency array missing an entry, a response arriving after the user has moved on, a component re-rendering because of a change it doesn't even display.</p>
+  <p>They also share the same bugs: two clicks racing each other, a callback reading a stale value, a dependency array missing an entry, a response that lands after the user has moved on, a component redrawing for a change it doesn't even show.</p>
 
-  <p>Nonchalant tries one primitive for all of it, and it's one JavaScript already has. An async generator can keep state in local variables, take input in order with <code>for await</code>, publish with <code>yield</code>, and clean up in <code>finally</code>. Nonchalant runs it as a <strong>process</strong> and handles the rest: delivering messages, updating the page, and carrying state across threads and networks.</p>
+  <p>Nonchalant starts from something JavaScript already has. An async generator keeps state in local variables, takes input in order with <code>for await</code>, publishes with <code>yield</code>, and cleans up in <code>finally</code>. That is nearly everything a piece of application state needs. Nonchalant runs the generator as a <strong>process</strong> and supplies the rest: it delivers messages, updates the page precisely, and carries state across threads and networks.</p>
+
+  <p>The result is that one small primitive takes the place of several libraries:</p>
+
+  <div class="scroll">
+  <table>
+    <thead><tr><th>What you'd usually reach for</th><th>What it becomes here</th></tr></thead>
+    <tbody>
+      <tr><td>A state library, or hooks and signals</td><td>A <code>let</code> inside a generator, updated in a loop</td></tr>
+      <tr><td>A query cache and a dependency-injection container</td><td>Asking for a process by name: the same name gets the same process</td></tr>
+      <tr><td>A socket layer that syncs a local copy</td><td>The same process, reached over a connection</td></tr>
+      <tr><td>A workflow engine</td><td>The same process, with its messages and side effects written down</td></tr>
+    </tbody>
+  </table>
+  </div>
+
+  <p>You learn one set of ideas. A piece of state can grow from a toggle into something shared, remote, or able to survive a restart, and the code that reads it stays the same the whole way.</p>
 </section>
 
 <section id="idea">
   <div class="sec-head"><span class="sec-num">02</span><h2>A process in one minute</h2></div>
 
-  <p>A process owns one piece of state and handles messages one at a time. Here is a counter:</p>
+  <p>A process owns one piece of state and handles its messages one at a time. Here is a counter, in full:</p>
 
 <pre><code data-ts>
 import { spawn } from '@nonchalant/core'
@@ -78,13 +94,13 @@ count.cast(1)                      // send it a message
 count()                            // read the latest state
 </code></pre>
 
-  <p><code>spawn</code> starts the generator and returns a <strong>handle</strong>. Its second argument is what the process is started with (this counter needs nothing), and <code>initial</code> is what a read returns before the first <code>yield</code>. Calling the handle, <code>count()</code>, reads the latest state. <code>count.cast(1)</code> puts a message in the process's <strong>mailbox</strong>. Messages are handled strictly in order, so three quick clicks always add three.</p>
+  <p><code>spawn</code> starts the generator and hands back a <strong>handle</strong>. The second argument is what the process starts with (this counter needs nothing), and <code>initial</code> is what a read returns before the first <code>yield</code>. Calling the handle, <code>count()</code>, reads the latest state, and <code>count.cast(1)</code> drops a message into the process's <strong>mailbox</strong>. Messages are handled strictly in order, so three quick clicks always add three.</p>
 
-  <p>There is no store to configure and no reducer to register. The state is a <code>let</code>, the update logic is the loop body, and the process lives until its generator returns or you dispose it.</p>
+  <p>That's all there is to it. There's no store to configure and no reducer to register: the state is a <code>let</code>, the update logic is the loop body, and the process lives until its generator returns or you dispose it.</p>
 
   <h3>Putting it on the page</h3>
 
-  <p>Views are built from tag functions and mounted once:</p>
+  <p>Views are built from plain tag functions and mounted once:</p>
 
 <pre><code data-ts>
 import { mount } from '@nonchalant/dom'
@@ -97,7 +113,7 @@ mount(document.getElementById('app')!, div({},
   span({}, () =&gt; (count() % 2 === 0 ? ' even' : ' odd'))))  // so is a function
 </code></pre>
 
-  <p>The view runs once and creates real DOM nodes. A process or a function placed in the tree is a <strong>binding</strong>: a live spot that updates itself when the state it read changes. Nothing else runs again. There is no re-render, so there are no dependency arrays or memoization, and an event handler never holds the props of an old render. (A closure can still keep a value you copied into it; read the process when you want the current one.)</p>
+  <p>The view runs once and creates real DOM nodes. A process or a function placed in the tree becomes a <strong>binding</strong>: a small live spot that updates itself when the state it read changes, while everything around it stays put. Because nothing re-renders, there are no dependency arrays to keep in sync, nothing to memoize, and no event handler holding on to an old render's props.</p>
 
   <div class="demo" data-demo="counter">
     <div class="demo-head">
@@ -112,37 +128,37 @@ mount(document.getElementById('app')!, div({},
 <section id="different">
   <div class="sec-head"><span class="sec-num">03</span><h2>What's different</h2></div>
 
-  <p>Each of these gets a full explanation later; the link under each one goes there.</p>
+  <p>A few things follow naturally from building on one primitive. Each gets a full explanation later, and the link under each card goes there.</p>
 
   <div class="grid2">
     <div class="card">
       <h4>Plain data, precise updates</h4>
-      <p>State is ordinary immutable objects and arrays, not signals or observable stores. Each <code>yield</code> is compared with the previous one, and only the bindings that read a changed value run again. Editing one row of a long list writes to that row alone, though the work of finding that row still grows with the list.</p>
+      <p>Your state is ordinary objects and arrays, updated the usual immutable way. There are no signals to wrap it in and no selectors to write. Each <code>yield</code> is compared with the one before, and only the bindings that read a changed value run again, so editing one row of a long list writes to that row and nothing else.</p>
       <a class="more" href="./guide.html#updates">How updates stay small →</a>
     </div>
     <div class="card">
       <h4>Input, in order</h4>
-      <p>Each process handles one message at a time, so its state never sees two updates interleave. What happens to input that arrives mid-work is a choice you write per process: handle it next, keep only the newest, cancel the work in flight, or drop answers that come back late. Ordering stops at the process: two processes can still act on the same record.</p>
+      <p>A process handles one message at a time, so its state never sees two updates interleave. When input arrives mid-work, you decide what happens in a line or two: handle it next, keep only the newest, cancel the work in flight, or ignore answers that come back late.</p>
       <a class="more" href="./guide.html#input">Input, in order →</a>
     </div>
     <div class="card">
       <h4>Location doesn't matter</h4>
-      <p>A process doesn't know where it runs. One line moves it into a Web Worker, another tab, or a server, and the code that reads it stays the same. What it can do wrong changes: across a connection its value can go stale and a call can fail, and both show up on the same handle. Only small patches of data cross the connection, never HTML.</p>
+      <p>A process doesn't know where it runs. Change one line and it lives in a Web Worker, another tab, or on a server, while the code that reads it stays exactly as it was. Only small patches of data cross the connection, and if the connection drops, the last value stays on screen, marked as stale, on the same handle.</p>
       <a class="more" href="./anywhere.html">Run it anywhere →</a>
     </div>
     <div class="card">
       <h4>One model, front to back</h4>
-      <p>The same shape covers a toggle, shared app state, a cached query, a chat room on a server, an order that survives a crash, and an AI agent that waits for a person's approval. One library where you would otherwise assemble a stack.</p>
+      <p>A toggle, a shared cart, a cached query, a chat room on a server, an order that survives a crash, an AI agent waiting for a person's approval: each is the same shape. One library covers what would otherwise be a stack of them.</p>
       <a class="more" href="./server.html">Servers, workflows, and agents →</a>
     </div>
     <div class="card">
       <h4>Tests without a browser</h4>
-      <p>A process is a generator, so a test sends it messages and checks what it yields. Clocks and services are passed in as messages and arguments, so tests run without a DOM, a network, or real delays.</p>
+      <p>A process is a generator, so a test sends it messages and checks what it yields. Clocks and services arrive as messages and arguments, which keeps tests fast and deterministic: no DOM, no network, and no waiting on real timers.</p>
       <a class="more" href="./docs/testing.html">Testing →</a>
     </div>
     <div class="card">
       <h4>Measured, not promised</h4>
-      <p>The claims about update precision are assertions in CI: exact DOM-write counts for a game and a 1,000-row benchmark, a bound on diff time, and checks that nothing leaks after disposal. End-to-end timings are measured separately, with the slow cases shown.</p>
+      <p>The precision claims on this site are assertions in CI: exact DOM-write counts for a game and a 1,000-row benchmark, a bound on diff time, and checks that nothing leaks after disposal. End-to-end timings are published separately, slow cases included.</p>
       <a class="more" href="./guide.html#budgets">The numbers →</a>
     </div>
   </div>
@@ -151,9 +167,13 @@ mount(document.getElementById('app')!, div({},
 <section id="demos">
   <div class="sec-head"><span class="sec-num">04</span><h2>See it run</h2></div>
 
-  <p>These demos run on this page using the library directly. Under each one, <em>source</em> shows the file that is running, so the listing and the demo are always the same code.</p>
+  <p>These demos run right here, on the library itself. Open <em>source</em> under any of them to see the exact file that is running; the listing and the demo are the same code, so they can't drift apart.</p>
 
-  <p>The first one is where the pieces meet. A durable job imports twelve records on a simulated worker in this tab, and the page reads it over the wire like any other process. Disconnect the client and the job keeps going while the page shows its last value as stale, then catches up when you reconnect. Kill the worker and it restarts from its last saved state: records already written are not written again, and a write that was in flight at the kill is retried under the same idempotency key, which the destination applies once. The counts on each row come from the destination, not from the job. Records show as written the moment they are, but they are saved when the job moves on, so a kill can briefly send one back to queued before the replay writes it.</p>
+  <p>The first shows the pieces working together. A durable job imports twelve records on a simulated worker in this tab, and the page reads it over the wire exactly as it would read any other process.</p>
+
+  <p>Try interrupting it. Disconnect the client, and the job carries on while the page keeps its last value, marked stale, until you reconnect and it catches up. Kill the worker, and it restarts from its last saved state: finished records aren't written again, and a write caught mid-flight is retried under the same idempotency key, so the destination applies it once. The counts on each row come from the destination itself, not from the job.</p>
+
+  <p>One detail you may spot: a record shows as written the moment it is, but it is saved when the job moves on, so a kill at just that moment can briefly send it back to queued before the replay finishes it.</p>
 
   <div class="demo" data-demo="job">
     <div class="demo-head">
@@ -182,13 +202,13 @@ mount(document.getElementById('app')!, div({},
     <details class="demo-src"><summary>source</summary><pre><code data-src></code></pre></details>
   </div>
 
-  <p>The job's full source and its failure tests are in the <a href="./examples/job/">example gallery</a>. There are more demos further on: a form, a drag gesture, and a game in <a href="./guide.html">the guide</a>, a Web Worker in <a href="./anywhere.html#worker">Run anywhere</a>, and an AI agent in <a href="./server.html#agents">Server &amp; agents</a>. The <a href="./examples/">example gallery</a> adds TodoMVC, routing, undo and redo, a query cache, the 7GUIs, and the js-framework-benchmark app.</p>
+  <p>The job's full source and its failure tests are in the <a href="./examples/job/">example gallery</a>. More demos appear along the way: a form, a drag gesture, and a game in <a href="./guide.html">the guide</a>, a Web Worker in <a href="./anywhere.html#worker">Run anywhere</a>, and an AI agent in <a href="./server.html#agents">Server &amp; agents</a>. The <a href="./examples/">example gallery</a> adds TodoMVC, routing, undo and redo, a query cache, the 7GUIs, and the js-framework-benchmark app.</p>
 </section>
 
 <section id="fit">
   <div class="sec-head"><span class="sec-num">05</span><h2>Where it fits</h2></div>
 
-  <p>Nonchalant borrows from projects you may already know:</p>
+  <p>Very little here is new on its own. Nonchalant borrows, gratefully, from projects you may already know:</p>
 
   <div class="scroll">
   <table>
@@ -204,9 +224,11 @@ mount(document.getElementById('app')!, div({},
   </table>
   </div>
 
-  <p>What's new is putting all of these behind one primitive. A piece of state can grow from a widget into shared state and move to a server without being rewritten, and the code that reads it doesn't change along the way. Making it durable keeps the same shape but asks more of the body: it restarts from its last saved snapshot rather than resuming mid-generator, and its side effects go through recorded steps. <a href="./server.html#durable">Server &amp; agents</a> spells out what changes.</p>
+  <p>What's new is putting all of them behind one primitive. A piece of state can start as a widget, become shared, and move to a server without being rewritten, and the code that reads it never changes along the way. Making it durable keeps the same shape and asks for two extra habits in the body: it restarts from its last saved snapshot rather than resuming mid-generator, and its side effects go through recorded steps. <a href="./server.html#durable">Server &amp; agents</a> walks through both.</p>
 
   <h3>What it isn't</h3>
+
+  <p>It helps to be clear about the edges:</p>
 
   <ul>
     <li><strong>Not React-compatible.</strong> Views are function calls such as <code>div({}, …)</code> rather than JSX, and there is no re-render to hook into.</li>
@@ -228,7 +250,7 @@ pnpm dev     # this site at /, the example gallery at /examples/
 pnpm test    # the whole suite, including the update-count budgets
 pnpm check   # strict TypeScript across packages, examples, and this site</code></pre>
 
-  <p>It is split into packages so an app takes only what it uses:</p>
+  <p>The library is split into packages, so an app takes only what it uses:</p>
 
   <div class="scroll">
   <table>

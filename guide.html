@@ -30,7 +30,7 @@
 <header class="mast sub" id="top">
   <div class="eyebrow">Guide</div>
   <h1>The model, step by step</h1>
-  <p class="deck">Processes, messages, views, updates, and shared state, each building on the one before. The counter from the <a href="./#idea">overview</a> is all you need to start.</p>
+  <p class="deck">Processes, messages, views, updates, and shared state, one idea at a time, each building on the last. If you've read the counter on the <a href="./#idea">overview</a>, you already know enough to start.</p>
   <ol class="toc">
     <li><a href="#processes">Processes</a></li>
     <li><a href="#messages">Messages: cast and call</a></li>
@@ -48,7 +48,7 @@
 <section id="processes">
   <div class="sec-head"><span class="sec-num">01</span><h2>Processes</h2></div>
 
-  <p>A process is an async generator run by <code>spawn</code>. In a real app you name its three types with <code>Proc&lt;State, Message, Args&gt;</code>: what it yields, what messages it accepts, and what it is started with.</p>
+  <p>A process is an async generator run by <code>spawn</code>. In a real app you give it three types with <code>Proc&lt;State, Message, Args&gt;</code>: what it yields, which messages it accepts, and what it starts with. From then on TypeScript checks every message sent to it and every value read from it.</p>
 
 <pre><code data-ts>
 import { spawn } from '@nonchalant/core'
@@ -76,9 +76,9 @@ const c = spawn(counter, { start: 10 }, { initial: 10 })
 c.cast({ type: 'add', by: 5 })
 </code></pre>
 
-  <p>Messages are a union of object types told apart by their <code>type</code> field, and the loop handles them with a <code>switch</code>, one <code>case</code> per message. The loop body plays the part other libraries give to a reducer, except that it can also <code>await</code>, keep private variables, and yield more than once.</p>
+  <p>Messages are a union of object types told apart by their <code>type</code> field, and the loop handles them with a <code>switch</code>, one <code>case</code> per message. The loop body plays the part other libraries give to a reducer, but it can also <code>await</code>, keep private variables, and yield more than once, so everything about one piece of state lives in one readable place.</p>
 
-  <p>State is updated immutably: reassign the <code>let</code> with a new object, spreading in whatever didn't change, as in <code>s = { ...s, total }</code>. The parts that didn't change stay identical, which is what makes updates cheap (section 06 explains why).</p>
+  <p>State is updated immutably: reassign the <code>let</code> with a new object, spreading in whatever didn't change, as in <code>s = { ...s, total }</code>. The untouched parts stay identical, and that is what keeps updates cheap (section 06 shows how).</p>
 
   <p>The third argument to <code>spawn</code> holds options. Besides <code>initial</code>, the most useful is <code>restart: 'on-crash'</code>, which reruns the generator from its arguments if it throws.</p>
 </section>
@@ -86,7 +86,7 @@ c.cast({ type: 'add', by: 5 })
 <section id="messages">
   <div class="sec-head"><span class="sec-num">02</span><h2>Messages: cast and call</h2></div>
 
-  <p>There are two kinds of message. A <strong>cast</strong> is one-way: the sender doesn't wait. A <strong>call</strong> expects an answer: the sender gets a promise, and the process answers by calling <code>msg.reply</code>. The message type says which is which:</p>
+  <p>There are two kinds of message. A <strong>cast</strong> is one-way: the sender moves on without waiting. A <strong>call</strong> expects an answer: the sender gets a promise, and the process answers by calling <code>msg.reply</code>. The message type says which is which:</p>
 
 <pre><code data-ts>
 type Item = { id: string; name: string; price: number }
@@ -124,9 +124,9 @@ shop.cast({ type: 'add', item: boots })
 const receipt = await shop.call({ type: 'checkout' })   // typed: { ok: boolean; charged: number }
 </code></pre>
 
-  <p>TypeScript routes each message: <code>cast</code> refuses a call, <code>call</code> refuses a cast, and the reply is typed. If the process crashes, finishes, or is disposed before it answers, the promise rejects instead of hanging.</p>
+  <p>TypeScript keeps the two apart: <code>cast</code> refuses a call, <code>call</code> refuses a cast, and the reply comes back typed. If the process crashes, finishes, or is disposed before it answers, the promise rejects rather than hanging. And if the caller stops caring, say the user navigated away, <code>call(msg, { signal })</code> lets it walk away: the promise rejects when the signal aborts, while the process still handles the message as usual.</p>
 
-  <p>Every handle also has three status reads: <code>pending</code> (the process is working toward its next yield), <code>stale</code> (the value survived a crash or a lost connection), and <code>error</code> (the last failure). They are reads like any other, so a view shows them the same way it shows state.</p>
+  <p>Every handle also carries three status reads: <code>pending</code> (the process is working toward its next yield), <code>stale</code> (the value survived a crash or a lost connection), and <code>error</code> (the last failure). They are reads like any other, so a view shows a spinner or an error the same way it shows state, with no separate loading API.</p>
 
   <div class="demo" data-demo="form">
     <div class="demo-head">
@@ -141,9 +141,9 @@ const receipt = await shop.call({ type: 'checkout' })   // typed: { ok: boolean;
 <section id="input">
   <div class="sec-head"><span class="sec-num">03</span><h2>Input, in order</h2></div>
 
-  <p>Messages wait in the mailbox and are handled one at a time. While a process is busy, awaiting a request for example, new messages queue behind it instead of interleaving with it. So a process's own state never sees two updates at once. That is the whole guarantee. It doesn't decide what should happen to input that arrives while the process is busy, it doesn't coordinate two processes, and it doesn't stop your server from receiving the same request twice.</p>
+  <p>Messages wait in the mailbox and are handled one at a time. While a process is busy, awaiting a request for example, new messages queue behind it rather than cutting in. So a process's state never sees two updates at once, and a whole family of race conditions simply can't happen inside it.</p>
 
-  <p>What to do with input that arrives mid-work is a policy, and there are four common ones. Each is a few lines, and you pick per process:</p>
+  <p>What should happen to input that arrives mid-work depends on the input, so it's yours to choose. There are four common policies, each a few lines, picked per process:</p>
 
   <div class="scroll">
   <table>
@@ -157,7 +157,7 @@ const receipt = await shop.call({ type: 'checkout' })   // typed: { ok: boolean;
   </table>
   </div>
 
-  <p>The <a href="./#demos">typeahead on the overview</a> uses the last two together. The search runs beside the loop and reports back with <code>self.cast</code>, so the mailbox keeps listening while it waits:</p>
+  <p>The <a href="./#demos">typeahead on the overview</a> combines the last two. The search runs beside the loop and reports back with <code>self.cast</code>, so the mailbox keeps listening while it waits:</p>
 
 <pre><code data-ts>
 for await (const msg of self) {
@@ -182,11 +182,11 @@ for await (const msg of self) {
 }
 </code></pre>
 
-  <p>With <code>self.latest()</code> instead, the loop is shorter and has no timer, but the search for a stale query runs to the end and its results appear briefly before the newest query is picked up. That is fine for some inputs and wrong for others, which is why it's a choice. The <a href="./examples/typeahead/">gallery typeahead</a> shows that version.</p>
+  <p>With <code>self.latest()</code> instead, the loop is shorter, but the search for a query you've typed past runs to the end and its results flash up briefly before the newest query is picked up. That's fine for some inputs and wrong for others, which is why it's a choice rather than a default. The <a href="./examples/typeahead/">gallery typeahead</a> shows that version.</p>
 
-  <p><code>self.signal</code> is an <code>AbortSignal</code> that fires when the process is disposed or crashes. Pass it to every fetch, and work that belongs to a process that no longer exists is cancelled. It is not a per-message signal: cancelling one request in favour of the next is the "cancel in flight" policy above.</p>
+  <p><code>self.signal</code> is an <code>AbortSignal</code> that fires when the process is disposed or crashes. Pass it to every fetch, and work that belongs to a process that no longer exists cancels itself. It covers the process's whole life rather than one message; cancelling one request in favour of the next is the "cancel in flight" policy above.</p>
 
-  <p>Ordering stops at the process boundary. Two processes, or two tabs, or two servers, can still act on the same record, and a request can still reach your API twice after a retry. Those need the usual tools: one process that owns the record, a database constraint, or an idempotency key.</p>
+  <p>The ordering guarantee belongs to one process. Two processes, tabs, or servers can still act on the same record, and a retried request can still reach your API twice. For those, the usual tools apply: give the record a single owning process, add a database constraint, or send an idempotency key.</p>
 </section>
 
 <section id="lifetime">
@@ -199,7 +199,7 @@ c[Symbol.dispose]()               // start teardown now
 await c[Symbol.asyncDispose]()    // or: start it, and wait until every finally block has run
 </code></pre>
 
-  <p>Disposal closes the mailbox, aborts <code>self.signal</code>, and runs the generator's <code>finally</code> blocks. Anything a process spawns belongs to it and is disposed with it, so cleanup follows structure: dispose a page and everything the page started goes too.</p>
+  <p>Disposal closes the mailbox, aborts <code>self.signal</code>, and runs the generator's <code>finally</code> blocks. Anything a process spawns belongs to it and is disposed with it, so cleanup follows the shape of your app: dispose a page, and everything the page started goes with it. There's no unsubscribe list to maintain.</p>
 
   <p>Inside a process, start children with <code>self.spawn</code>. It takes the same arguments as <code>spawn</code>, and the child belongs to the process wherever the call is, before or after an <code>await</code>:</p>
 
@@ -214,7 +214,7 @@ const page: Proc&lt;VNode, never, void&gt; = async function* (self) {
 
   <div class="note"><b>Why not plain <code>spawn</code>?</b> A bare <code>spawn</code> inside a process also attaches to it, but only in the synchronous part of a step. After an <code>await</code> it runs unowned, so moving it below an <code>await</code> would quietly change how long it lives. Use plain <code>spawn</code> inside a body only for a child that should outlive the process.</div>
 
-  <p>Processes are cheap enough to be short-lived. This demo starts one per drag: it begins on pointer-down, yields a position for each move, and is disposed on pointer-up, taking its subscriptions with it.</p>
+  <p>Processes are light enough to be short-lived. This demo starts one per drag: it begins on pointer-down, yields a position for each move, and is disposed on pointer-up, taking its listeners with it.</p>
 
   <div class="demo" data-demo="drag">
     <div class="demo-head">
@@ -229,9 +229,9 @@ const page: Proc&lt;VNode, never, void&gt; = async function* (self) {
 <section id="views">
   <div class="sec-head"><span class="sec-num">05</span><h2>Views and bindings</h2></div>
 
-  <p>Views are plain function calls. <code>@nonchalant/dom/tags</code> exports one function per HTML element, called as <code>div(attributes, ...children)</code>, and <code>h('my-element', attributes, ...children)</code> covers any other tag. Nothing is parsed from strings, so text from your data can never turn into markup.</p>
+  <p>Views are plain function calls, with no compiler or JSX transform in between. <code>@nonchalant/dom/tags</code> exports one function per HTML element, called as <code>div(attributes, ...children)</code>, and <code>h('my-element', attributes, ...children)</code> covers any other tag. Nothing is parsed from strings, so text from your data can never turn into markup.</p>
 
-  <p>A component is an ordinary function that takes the processes it needs and returns a tree:</p>
+  <p>A component is just a function that takes the processes it needs and returns a tree:</p>
 
 <pre><code data-ts>
 function Summary(shop: Process&lt;Cart, CartMsg&gt;): VNode {
@@ -247,9 +247,9 @@ function Summary(shop: Process&lt;Cart, CartMsg&gt;): VNode {
 
   <p>The function runs once. Each function inside the tree is a <strong>binding</strong>, whether it sits in a child position or an attribute, and so is a process placed directly in the tree. A binding runs again whenever something it read changes, and it updates only its own spot on the page. (<code>onclick</code> is different: it's an event handler, called when the event fires.)</p>
 
-  <p>Structure changes happen inside bindings too. A binding that returns elements is a <strong>region</strong>, which the renderer patches in place. A binding that returns an array of elements with <code>key</code>s is a keyed list: rows are matched by key, and only the rows that were added, removed, or moved touch the DOM.</p>
+  <p>Changes of structure happen inside bindings too. A binding that returns elements is a <strong>region</strong>, which the renderer patches in place. A binding that returns an array of elements with <code>key</code>s is a keyed list: rows are matched by key, and only rows that were added, removed, or moved touch the DOM.</p>
 
-  <p>Outside a view, two functions subscribe in the same way:</p>
+  <p>Outside a view, two functions subscribe the same way:</p>
 
 <pre><code data-ts>
 const itemCount = derive(() =&gt; shop().items.length)
@@ -268,7 +268,7 @@ const stop = effect(() =&gt; {
 
   <p class="lede">Libraries usually make you choose between plain data and precise updates. Nonchalant gives you both.</p>
 
-  <p>With plain immutable data (React, Redux), state is easy to reason about, but a change re-runs whole components, and you memoize to win back the cost. With reactive containers (signals, observable stores), updates are precise, but your state is no longer plain data. Nonchalant keeps plain data and makes updates precise in three steps:</p>
+  <p>With plain immutable data (React, Redux), state is easy to reason about, but a change re-runs whole components, and you memoize to win back the cost. With reactive containers (signals, observable stores), updates are precise, but your state is no longer plain data. Nonchalant keeps the data plain and gets the precision in three quiet steps:</p>
 
   <ol>
     <li><strong>Each yield is diffed.</strong> The new state is compared with the previous one, producing a list of changed paths. Immutable updates keep unchanged parts identical, so the comparison skips them without looking inside. Its cost follows the size of the change, not the size of the state.</li>
@@ -284,11 +284,11 @@ yield s                                     // the diff: total changed
 // () =&gt; cart().items[3].done      does not
 </code></pre>
 
-  <p>There is no compiler and no dependency list. What it asks of you is the update style: reassign with <code>let</code> and spread. Mutating an object in place hides the change from the diff, and deep-cloning everything makes every part look changed.</p>
+  <p>There's no compiler and no dependency list. The one thing it asks of you is the update style: reassign with <code>let</code> and spread. Mutating an object in place hides the change from the diff, and deep-cloning everything makes every part look changed.</p>
 
   <h3>A game at 60 frames per second</h3>
 
-  <p>This demo ports the physics of the classic <a href="https://elm-lang.org/examples/mario">Elm Mario example</a>. One process holds the world. Animation frames and arrow keys arrive as messages, and only frames move the world forward, so holding a key can never advance the physics twice in one frame. The view is built once. After that, the busiest frame makes two DOM writes, and no element is ever replaced.</p>
+  <p>This demo ports the physics of the classic <a href="https://elm-lang.org/examples/mario">Elm Mario example</a>. One process holds the world. Animation frames and arrow keys arrive as messages, and only frames move the world forward, so holding a key can never advance the physics twice in one frame. The view is built once, and from then on even the busiest frame makes just two DOM writes, with no element ever replaced.</p>
 
   <div class="demo" data-demo="mario">
     <div class="demo-head">
@@ -301,7 +301,7 @@ yield s                                     // the diff: total changed
 
   <h3 id="budgets">Checked in CI</h3>
 
-  <p>These numbers are assertions in the test suite, so a change that breaks one fails the build:</p>
+  <p>The precision described above isn't a promise; it's checked. Each of these is an assertion in the test suite, so a change that breaks one fails the build:</p>
 
   <div class="scroll">
   <table>
@@ -319,13 +319,13 @@ yield s                                     // the diff: total changed
   </table>
   </div>
 
-  <p>These budgets assert update precision: which bindings re-run and exactly which DOM writes an update makes. Those counts don't depend on the machine. Precise is not the same as cheap, though. Finding the one row to write in a 10,000-row list still walks the list, and a list binding that maps over every row rebuilds every row's description. How long the whole path takes, from message to settled DOM and over the wire, is measured separately and not gated. <a href="./docs/performance.html">Performance</a> has the numbers and what to do about them.</p>
+  <p>These are counts, so they hold on any machine. Counting writes isn't the same as timing them, though: finding the one row to write in a 10,000-row list still walks the list, and a list binding that maps over every row rebuilds every row's description. How long the whole path takes, from message to settled DOM and over the wire, is measured separately. <a href="./docs/performance.html">Performance</a> has those numbers and what to do about the slow cases.</p>
 </section>
 
 <section id="registry">
   <div class="sec-head"><span class="sec-num">07</span><h2>Sharing state by name</h2></div>
 
-  <p>A process that one component uses can be spawned right where it's needed. State that several parts of an app need, or that is expensive to create, goes in a <strong>registry</strong>:</p>
+  <p>A process that one component uses can be spawned right where it's needed. State that several parts of an app share, or that is expensive to create, goes in a <strong>registry</strong>:</p>
 
 <pre><code data-ts>
 import { define, registry } from '@nonchalant/core'
@@ -340,7 +340,7 @@ const p1 = app.lookup('product', { id: 'boots' })  // starts the process
 const p2 = app.lookup('product', { id: 'boots' })  // the same process as p1
 </code></pre>
 
-  <p><code>lookup(name, args)</code> is get-or-spawn. The first lookup starts the process; later lookups with the same name and arguments return the same one. That one mechanism does three jobs:</p>
+  <p><code>lookup(name, args)</code> is get-or-spawn. The first lookup starts the process, and later lookups with the same name and arguments return the same one. That small mechanism does three jobs that usually take three separate libraries:</p>
 
   <ul>
     <li><strong>Dependency injection.</strong> A component asks for what it needs by name, with no provider tree and no prop drilling.</li>
@@ -361,7 +361,7 @@ const p2 = app.lookup('product', { id: 'boots' })  // the same process as p1
 <section id="sugar">
   <div class="sec-head"><span class="sec-num">08</span><h2>Shorter forms</h2></div>
 
-  <p>Everything so far is the generator. Two common cases have a shorter way to write one. Each produces an ordinary process, so everything on this site treats it the same way:</p>
+  <p>Everything so far has been the generator, and it's always available. Two common cases also have a shorter way to write one. Each produces an ordinary process, so nothing else on this site needs to know which form you used:</p>
 
   <div class="scroll">
   <table>
@@ -393,13 +393,13 @@ function count(n: number, msg: Msg): number {
 const counter = reducer(() =&gt; 0, count)
 </code></pre>
 
-  <p>A reducer is synchronous and keeps no private state. Once a process needs to await, yield more than once for a message, or clean up in <code>finally</code>, write the generator instead; its messages and its callers stay the same.</p>
+  <p>A reducer is synchronous and keeps no private state. When a process grows to need an <code>await</code>, more than one yield per message, or a <code>finally</code>, rewrite it as the generator; its messages and its callers stay exactly the same.</p>
 </section>
 
 <section id="inspect">
   <div class="sec-head"><span class="sec-num">09</span><h2>Seeing inside</h2></div>
 
-  <p>A process keeps its state inside a suspended generator, where browser devtools can't see it. <code>@nonchalant/inspect</code> can. It records every spawn, message, reply, yield, crash, and exit, and shows the live process tree, a timeline of events, and the state of any process at any recorded moment.</p>
+  <p>A process keeps its state inside a suspended generator, where browser devtools can't reach it. <code>@nonchalant/inspect</code> can. It records every spawn, message, reply, yield, crash, and exit, and shows you the live process tree, a timeline of events, and the state of any process at any recorded moment.</p>
 
 <pre><code data-ts>
 import { mountInspector } from '@nonchalant/inspect'
@@ -421,7 +421,7 @@ const panel = mountInspector(document.getElementById('inspector')!)   // before 
     <tbody>
       <tr><td><code>p()</code></td><td>Reads the latest value. Inside a binding, <code>derive</code>, or <code>effect</code>, it also subscribes to the paths read.</td></tr>
       <tr><td><code>p.cast(msg)</code></td><td>Sends a one-way message.</td></tr>
-      <tr><td><code>p.call(msg)</code></td><td>Sends a request and returns a promise of the typed reply. Rejects if the process crashes, finishes, or is disposed first.</td></tr>
+      <tr><td><code>p.call(msg, { signal })</code></td><td>Sends a request and returns a promise of the typed reply. Rejects if the process crashes, finishes, or is disposed first, or if the optional <code>signal</code> aborts.</td></tr>
       <tr><td><code>p.pending</code>, <code>p.stale</code>, <code>p.error</code></td><td>Working toward the next yield; the value survived a failure; the last failure.</td></tr>
       <tr><td><code>for await (const v of p)</code></td><td>Iterates over values. A slow reader gets the newest value, never a backlog.</td></tr>
       <tr><td><code>p[Symbol.dispose]()</code></td><td>Starts teardown now.</td></tr>

@@ -14,7 +14,7 @@
 </main>
 <aside class="explain">
 <h2>How it works</h2>
-<p>One process owns the state: messages in, one immutable yield per message. The generator body is the reducer — no actions, no dispatch table, just a loop.</p>
+<p>One process owns the state: messages in, one immutable yield per message. The generator body is the reducer, so there are no action creators and no dispatch table, just a loop.</p>
 <pre><code><span class="k">for</span> <span class="k">await</span> (<span class="k">const</span> msg <span class="k">of</span> self) {
   <span class="k">switch</span> (msg.<span class="k">type</span>) {
     <span class="k">case</span> <span class="s">'add'</span>:
@@ -27,7 +27,7 @@
   }
   <span class="k">yield</span> { todos, filter }
 }</code></pre>
-<p>The list is a keyed thunk hole: toggling a todo patches exactly one row; every other node sleeps. The process lives in <code>todos.ts</code>, where its tests drive the generator directly — message in, yield out — with no runtime and no DOM (see <code>docs/testing.md</code>).</p>
+<p>The list is a keyed binding, so toggling a todo patches exactly one row and every other node is left alone. The process lives in <code>todos.ts</code>, where its tests drive the generator directly, message in and yield out, with no runtime and no DOM (see <code>docs/testing.md</code>).</p>
 </aside>
 </div>
 <script type="module" src="./main.ts"></script>

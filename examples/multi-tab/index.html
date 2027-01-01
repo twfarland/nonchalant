@@ -14,7 +14,7 @@
 </main>
 <aside class="explain">
 <h2>How it works</h2>
-<p>Every tab requests the same Web Lock; the browser grants it to one, and that tab hosts the counter over a BroadcastChannel transport. Every tab — the winner included — connects as a client, so the code is uniform. Close the hosting tab and the lock, and the job, move to another.</p>
+<p>Every tab asks for the same Web Lock. The browser grants it to one, and that tab hosts the counter over a BroadcastChannel transport. Every tab, the host included, connects as a client, so they all run the same code. Close the hosting tab and the lock passes to another, taking the hosting with it.</p>
 <pre><code><span class="k">void</span> navigator.locks.request(CHANNEL, <span class="k">async</span> () =&gt; {
   expose(registry({ counter: define(counter) }), hostTransport)
   hostTransport.announce()     <span class="c">// tells every tab to look up again</span>

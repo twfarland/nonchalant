@@ -7,29 +7,30 @@
 > migration path. Read it, run the demos, take the ideas — but do not put it in
 > production.
 
-Write application state as async generators. The page updates only where the
-state changed, and the same process runs in a worker, another tab, or on your
-server.
+Application state, written as plain async generators. Your page updates exactly
+where something changed, and the same code runs in a worker, another tab, or on
+your server.
 
 **[Read the site](https://twfarland.github.io/nonchalant/)**: an overview, a
 guide, live demos, the documentation, and the example gallery.
 
 ## Why it exists
 
-A typical web app manages its state with several different tools: hooks or
-signals for component state, a store for shared state, a query cache for server
-data, a socket layer to keep live data in sync, and a workflow engine for
-long-running backend jobs. Each has its own API, lifecycle, and failure modes,
-and moving state from one to another means rewriting it. The same bugs recur in
-all of them: clicks interleaving with half-finished work, handlers holding an
-old render's props, missing dependencies, responses that land after the user
-has moved on, and re-renders caused by changes a component doesn't display.
+Most apps assemble their state from a handful of tools: hooks or signals for
+component state, a store for shared state, a query cache for server data, a
+socket layer to keep live data in sync, and a workflow engine for long-running
+backend jobs. Each has its own API, lifecycle, and ways to fail, and when a
+piece of state outgrows one, it gets rewritten for the next. They share the
+same bugs, too: clicks interleaving with half-finished work, handlers holding
+an old render's props, missing dependencies, responses that land after the user
+has moved on, and re-renders caused by changes a component doesn't even show.
 
-Nonchalant tries one primitive for all of it, and it is one JavaScript already
+Nonchalant replaces them with one primitive, and it is one JavaScript already
 has. An async generator keeps state in local variables, takes input in order
-with `for await`, publishes with `yield`, and cleans up in `finally`.
-Nonchalant runs it as a **process**: `spawn` returns a typed handle for reading
-its state, sending it messages, and disposing it.
+with `for await`, publishes with `yield`, and cleans up in `finally`. That is
+nearly everything a piece of application state needs. Nonchalant runs the
+generator as a **process**, and `spawn` returns a typed handle for reading its
+state, sending it messages, and disposing it.
 
 ```ts
 import { spawn } from '@nonchalant/core'
@@ -53,12 +54,15 @@ mount(document.getElementById('app')!, div({},
 ```
 
 The view runs once. A process or a function placed in the tree is a binding
-that updates only its own spot on the page when the state it read changes. The
-same process can be shared by name through a registry, moved to a worker or a
-server by changing one line, or made durable so it survives a restart (a
-durable body restores from its last saved snapshot and runs side effects
-through recorded steps; [docs/server.md](docs/server.md) has the rules). It is not
-a React component model, an Erlang runtime, or a full query client.
+that updates only its own spot on the page when the state it read changes, so
+there is nothing to memoize and no dependency array to keep in sync. From
+there the same process can grow without being rewritten: shared by name
+through a registry (which doubles as dependency injection and a query cache),
+moved to a worker or a server by changing one line, or made durable so it
+survives a restart (a durable body restores from its last saved snapshot and
+runs side effects through recorded steps; [docs/server.md](docs/server.md) has
+the rules). It is not a React component model, an Erlang runtime, or a full
+query client.
 
 ## What it offers
 

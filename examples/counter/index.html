@@ -14,7 +14,7 @@
 </main>
 <aside class="explain">
 <h2>How it works</h2>
-<p>This is the whole app. <code>cell(0)</code> is five lines of sugar over <code>spawn</code> — a process whose messages are its next values — and a process is already a valid slot, so <code>span({}, count)</code> is a live binding. The function runs once; there is no re-render.</p>
+<p>This is the whole app. <code>cell(0)</code> is a few lines of sugar over <code>spawn</code>: a process whose messages are its next values. A process can sit directly in the view tree, so <code>span({}, count)</code> is already a live binding. The view function runs once, and nothing ever re-renders.</p>
 <pre><code><span class="k">function</span> Counter(): VNode {
   <span class="k">const</span> count = cell(0)
   <span class="k">return</span> div({ class: <span class="s">'card'</span> },

@@ -14,7 +14,7 @@
 </main>
 <aside class="explain">
 <h2>How it works</h2>
-<p>SVG through <code>h()</code> — the namespace is inferred down the tree. Undo/redo works on snapshots, and a whole radius drag collapses into one undo step: the first resize remembers the pre-drag state, and releasing the slider commits it.</p>
+<p>The SVG is built with <code>h()</code>, which infers the namespace down the tree. Undo and redo work on snapshots, and a whole radius drag collapses into one undo step: the first resize remembers the state before the drag, and releasing the slider commits it.</p>
 <pre><code><span class="k">case</span> <span class="s">'resize'</span>:
   <span class="k">if</span> (dragBase === <span class="k">null</span>) dragBase = circles   <span class="c">// remember where the drag began</span>
   circles = circles.map((c) =&gt; (c.id === msg.id ? { ...c, r: msg.r } : c))

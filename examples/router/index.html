@@ -14,8 +14,8 @@
 </main>
 <aside class="explain">
 <h2>How it works</h2>
-<p>Built on <code>examples/lib/router.ts</code> (~40 lines of userland): the route is a process, <code>link()</code> returns spreadable anchor attrs, and navigation uses <code>location.replace</code> by default — browsing around doesn't pile up back-button history.</p>
-<p>Pages are view processes. Navigating disposes the outgoing page — its whole scope, page-local state included — yields a loading state, awaits the <code>import()</code> (that's the code splitting), and yields the new page.</p>
+<p>The router is <code>examples/lib/router.ts</code>, about 40 lines of ordinary userland code. The route is a process, <code>link()</code> returns anchor attributes you spread into an element, and navigation uses <code>location.replace</code> by default, so browsing around doesn't pile up back-button history.</p>
+<p>Pages are view processes. Navigating disposes the outgoing page along with everything it owned, page-local state included, then yields a loading state, awaits the <code>import()</code> (that's the code splitting), and yields the new page.</p>
 <pre><code><span class="k">for</span> <span class="k">await</span> (<span class="k">const</span> route <span class="k">of</span> router.route) {
   current?.[Symbol.dispose]()          <span class="c">// the outgoing page's scope ends here</span>
   <span class="k">if</span> (route === <span class="s">'about'</span>) {

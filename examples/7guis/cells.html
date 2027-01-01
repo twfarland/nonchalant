@@ -21,7 +21,7 @@
 </main>
 <aside class="explain">
 <h2>How it works</h2>
-<p>Every cell's value is a derive that parses its formula and resolves references by reading other cells' derives — so dependency tracking is automatic and exact. Edit A1 and only formulas that (transitively) mention A1 recompute; unrelated cells never even re-parse (the test counts evaluations). A formula whose result didn't change wakes nobody downstream, and reference cycles come back as <code>#CYCLE</code> instead of a hang.</p>
+<p>Every cell's value is a derive that parses its formula and reads the derives of the cells it references, so dependency tracking is automatic and exact. Edit A1 and only formulas that mention A1, directly or indirectly, recompute; unrelated cells don't even re-parse (the test counts evaluations). A formula whose result didn't change wakes nothing downstream, and a reference cycle shows <code>#CYCLE</code> rather than hanging.</p>
 <pre><code><span class="k">const</span> d = derive((): CellValue =&gt; {
   <span class="k">const</span> src = formulas()[key] ?? <span class="s">''</span>    <span class="c">// tracked read: exactly this cell's path</span>
   <span class="k">if</span> (!src.startsWith(<span class="s">'='</span>)) <span class="k">return</span> literalOrText(src)

@@ -34,7 +34,7 @@
 <h2>How it works</h2>
 <p>The model is stubbed and runs in this tab, so the demo is deterministic: ask about a <em>process</em>, a <em>patch</em>, a <em>worker</em> or <em>durable</em> and it searches; give it arithmetic and it calculates; say <em>refund 20</em> and it has to ask you first.</p>
 
-<p>An agent loop is a process. Not "a process under the hood" — the same one the counter demo uses. State is a <code>let</code>, the mailbox is <code>for await</code>, every change is a <code>yield</code>, and the page binds to it the way it binds to a todo list. The transcript above is that state: the streaming answer is its last line while it arrives, and the finished step lands in the same place.</p>
+<p>An agent loop is a process: not something built on processes under the hood, but the same kind the counter demo uses. State is a <code>let</code>, the mailbox is <code>for await</code>, every change is a <code>yield</code>, and the page binds to it the way it binds to a todo list. The transcript above is that state: the streaming answer is its last line while it arrives, and the finished step lands in the same place.</p>
 <pre><code><span class="k">for</span> <span class="k">await</span> (<span class="k">const</span> msg <span class="k">of</span> self) {
   <span class="k">for</span> (<span class="k">let</span> turn = 0; turn &lt; MAX_TURNS; turn++) {
     <span class="k">const</span> plan = <span class="k">await</span> d.step(<span class="s">`plan-${turn}`</span>, () =&gt; model.plan(transcript, SPECS, { signal: self.signal }))
@@ -46,8 +46,8 @@
 }</code></pre>
 
 <h2>Tools are processes</h2>
-<p>A tool call is <code>call()</code>. That is why the counters above are live — each tool is a running process with state of its own — and why a tool could just as well be on a server: it is reached by a registry lookup, and a registry lookup does not care about distance.</p>
-<p>It is also why <strong>human-in-the-loop needs no mechanism</strong>. The approval tool simply does not reply until you click:</p>
+<p>A tool call is <code>call()</code>. That's why the counters above are live, since each tool is a running process with state of its own, and it's why a tool could just as well live on a server: it is reached by a registry lookup, and a lookup doesn't care about distance.</p>
+<p>It's also why <strong>human-in-the-loop needs no special mechanism</strong>. The approval tool simply doesn't reply until you click:</p>
 <pre><code><span class="k">for</span> <span class="k">await</span> (<span class="k">const</span> msg <span class="k">of</span> self) {
   <span class="k">switch</span> (msg.<span class="k">type</span>) {
     <span class="k">case</span> <span class="s">'request'</span>:                                    <span class="c">// parked until somebody decides</span>
@@ -64,7 +64,7 @@
 
 <h2>Durability is a wrapper</h2>
 <p>The agent is wrapped in <code>durable()</code>: each message is journaled before it is handled, each <code>d.step</code> is journaled as it completes, and the state and the cursor are committed together when the process asks for its next message. Press <strong>kill the machine</strong> in the middle of a question — the process is disposed, the next lookup activates a new one, and it carries on from the journal instead of asking the model again.</p>
-<p>Two honest details. An effect that was <em>in flight</em> when the process died runs again, because its result never landed: a step executes at least once and is recorded exactly once, and it is handed an idempotency key so the outside world can make it exactly-once too. And the store is a port: the adapter here keeps everything in a <code>Map</code>, and a real one implements the same eight methods over whatever it is built on, with the process above it unchanged.</p>
+<p>Two details are worth knowing. An effect that was <em>in flight</em> when the process died runs again, because its result never landed: a step executes at least once and is recorded exactly once, and it is handed an idempotency key so the outside world can make it exactly-once too. And the store is a port: the adapter here keeps everything in a <code>Map</code>, and a real one implements the same eight methods over whatever it is built on, with the process above it unchanged.</p>
 <pre><code><span class="k">const</span> run = durable(agent, { store, key: (args) =&gt; args.id })</code></pre>
 <h2>A real model</h2>
 <p>The stub is one <code>Model</code>; <code>claude.ts</code> (the Messages API) and <code>openai.ts</code> (chat completions, which local servers such as Ollama, vLLM and llama.cpp speak too) are two more, on plain <code>fetch</code>. <code>plan</code> is native tool calling, <code>say</code> reads the streamed answer word by word, and the process's signal cancels the stream. Add <code>?model=claude</code> to this page's address, or <code>?model=openai&amp;id=llama3.2&amp;base=http://localhost:11434/v1</code>, and paste a key when asked: it is held in memory for this tab and never stored.</p>
