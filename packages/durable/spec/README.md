@@ -30,10 +30,12 @@ Safety, every state (`safety`):
 | `noStrandedWork` | unacknowledged messages imply a wake time |
 | `deadLetterBound`, `ackedXorDead`, `deadKeepsCommitted` | attempts never exceed `maxAttempts`; never both acked and dead; a dead letter keeps the committed state |
 | `noIdleWaiter` | an activation waiting with nothing queued holds no caller |
-| `fencedEnds` | an activation refused with `Fenced` ends; it does not crash into a restart |
+| `fencedEnds` | an activation refused with `Fenced` ends; it does not crash into a restart (its instance may `reclaim`, below) |
 | `oneCallInFlight` | at most one unacknowledged copy of a call |
 | `evictionKeepsCasts` | a cast an evicted instance had taken and not yet journaled is never refused by the load after the eviction |
-| `fencedCastsReported` | a cast a fenced activation took and could not journal (refused, or queued behind a refusal, or sent after one) is handed to `onLost`, never dropped in silence; the replay compares the model's `reported` count with the real `onLost` calls at every step |
+| `fencedCastsReclaimed` | a cast a fenced activation took and could not journal (refused, queued behind a refusal, or sent after one) is rescued: the instance claims the key back (`reclaim`: a fresh load on the same host) and journals it first, up to `maxReclaims` times |
+| `fencedCastsReported` | past `maxReclaims`, such a cast is handed to `onLost`, never dropped in silence; the replay compares the model's `reported` count with the real `onLost` calls at every step |
+| `castsAccounted` | every cast sent is journaled exactly once, still held (taken, rescued, or with an evicted instance's appender), handed to `onLost`, or gone with a host that died |
 | `startedNeverSkipped` | `latest()` never passes over a message an earlier activation started |
 | `oneWakePerLease`, `redeliveryFenced` | `due` never hands out a leased key; a wake that meets a live activation fences it, and nothing commits twice |
 
@@ -83,6 +85,11 @@ npx -y pnpm@10.33.0 quint run --main=buggyLatestStrands --step=faultyStep --inva
   to the broken activation after; nothing was told. Now each goes to
   `onLost`. Found by review; no idle eviction is needed, only a second
   activation of the key (another host).
+
+- `buggyNoReclaim` (`fencedCastsReclaimed`): the fix above, before the next
+  one. A cast the fence refused went to `onLost`, so it reached the key's
+  owner only if the application routed it there. Now the instance claims the
+  key back and journals it; `onLost` is told only past `maxReclaims`.
 
 - `buggyEvictMidAppend` (`evictionKeepsCasts`): a cast is taken off the
   mailbox (`sendCast`) and journaled later (`appendCast`). The durable hold

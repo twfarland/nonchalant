@@ -114,15 +114,45 @@ describe('a message that keeps crashing the process', () => {
 // ---------- fencing ----------
 
 describe('two activations of one key', () => {
-  it('the later one wins: the earlier stops at its next write and changes nothing', async () => {
+  it('the later load wins the log; the earlier, refused a cast, claims it back and journals it, losing nothing', async () => {
     const store = memoryStore()
-    const opts = { store, key: (): string => 'shared' }
+    const lost: Json[] = []
+    const opts = { store, key: (): string => 'shared', onLost: (_: string, msg: Json) => void lost.push(msg) }
 
     const older = spawn(durable(adder, opts), undefined)
     older.cast({ type: 'add', n: 1 })
     await settle()
 
     const newer = spawn(durable(adder, opts), undefined) // its load claims the key
+    await settle()
+    older.cast({ type: 'add', n: 100 }) // refused by the fence, so the older instance reclaims
+    newer.cast({ type: 'add', n: 10 })
+    await settle()
+
+    expect(older.error).toBeUndefined() // superseded is not a crash
+    expect(newer.error).toBeUndefined()
+    expect(older()).toStrictEqual({ total: 111 }) // it replayed the newer's message, then its own
+    expect(lost).toStrictEqual([])
+    expect((await store.pending('shared', 0)).map((l) => l.msg)).toStrictEqual([])
+    newer[Symbol.dispose]()
+    older[Symbol.dispose]()
+
+    const after = spawn(durable(adder, opts), undefined)
+    await settle()
+    expect(after()).toStrictEqual({ total: 111 }) // each message in the log once
+    after[Symbol.dispose]()
+  })
+
+  it('with maxReclaims 0 the earlier stops at its next write, changes nothing, and hands the cast to onLost', async () => {
+    const store = memoryStore()
+    const lost: Json[] = []
+    const opts = { store, key: (): string => 'shared0', maxReclaims: 0, onLost: (_: string, msg: Json) => void lost.push(msg) }
+
+    const older = spawn(durable(adder, opts), undefined)
+    older.cast({ type: 'add', n: 1 })
+    await settle()
+
+    const newer = spawn(durable(adder, opts), undefined)
     await settle()
     older.cast({ type: 'add', n: 100 })
     newer.cast({ type: 'add', n: 10 })
@@ -131,7 +161,7 @@ describe('two activations of one key', () => {
     expect(older.error).toBeUndefined() // superseded is not a crash: it just stops
     expect(older()).toStrictEqual({ total: 1 })
     expect(newer()).toStrictEqual({ total: 11 })
-    expect((await store.pending('shared', 0)).map((l) => l.msg)).toStrictEqual([])
+    expect(lost).toStrictEqual([{ type: 'add', n: 100 }])
     newer[Symbol.dispose]()
 
     const after = spawn(durable(adder, opts), undefined)

@@ -48,7 +48,7 @@ export function project(raw: Record<string, Value>): Record<string, unknown> {
   const act = (a: Rec) => ({
     live: a['live'], id: a['id'], epoch: a['epoch'], handling: a['handling'], stage: a['stage'], idx: a['idx'],
     inflight: a['inflight'], replies: a['replies'], outcome: a['outcome'], newest: a['newest'], broken: a['broken'],
-    accepted: (a['accepted'] as number[]).length, queued: (a['lo'] as number) <= (a['hi'] as number),
+    accepted: (a['accepted'] as number[]).length, rescued: (a['rescued'] as number[]).length, queued: (a['lo'] as number) <= (a['hi'] as number),
   })
   const tx = s['tx'] as Rec | undefined
   const counts = (m: Value): number[][] => [...(m as Map<Value, number>)].filter(([, n]) => n > 0)

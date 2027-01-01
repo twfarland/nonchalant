@@ -30,3 +30,7 @@ module buggyEvictMidAppend {
 module buggySilentFence {
   import durable(BUGS = Set("silentFence")).* from "./durable"
 }
+
+module buggyNoReclaim {
+  import durable(BUGS = Set("noReclaim")).* from "./durable"
+}

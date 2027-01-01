@@ -134,7 +134,7 @@ describe('fencedEnds: a superseded activation whose handler throws', () => {
   })
 
   for (const maxAttempts of [3, undefined]) {
-    it(`ends without crashing when the refusal it met first was an append (maxAttempts ${maxAttempts})`, async () => {
+    it(`does not crash when the refusal it met first was an append; it claims the key back once, for the cast (maxAttempts ${maxAttempts})`, async () => {
       const inner = memoryStore()
       let loads = 0
       const store: Store = { ...inner, load: (key) => (loads++, inner.load(key)) }
@@ -149,8 +149,8 @@ describe('fencedEnds: a superseded activation whose handler throws', () => {
       await settle()
 
       expect(p.error).toBeUndefined()
-      expect(loads).toBe(1)
-      expect(await inner.pending('k', 0)).toHaveLength(1)
+      expect(loads).toBe(2) // one reclaim, no supervisor restarts
+      expect(await inner.pending('k', 0)).toHaveLength(2) // the refused cast is journaled behind the first
       p[Symbol.dispose]()
     })
   }
@@ -352,17 +352,57 @@ describe('evictionKeepsCasts: a registry evicting an instance whose append is in
 })
 
 describe('lostCasts: a cast a superseded activation could not journal', () => {
-  it('is handed to onLost rather than dropped in silence', async () => {
+  const counter: DurableProc<number, Work, void> = async function* (self, _args, d) {
+    let n = d.restored ?? 0
+    yield n
+    for await (const _msg of self) yield ++n
+  }
+
+  it('is journaled by the instance claiming the key back, not handed to onLost', async () => {
     const store = memoryStore()
     const lost: [string, unknown][] = []
-    const counter: DurableProc<number, Work, void> = async function* (self, _args, d) {
-      let n = d.restored ?? 0
-      yield n
-      for await (const _msg of self) yield ++n
-    }
     const p = spawn(durable(counter, { store, key: (): string => 'k', onLost: (key, msg) => void lost.push([key, msg]) }), undefined)
     await settle()
     await store.load('k') // another host claims the key
+    p.cast({ type: 'work' })
+    await settle()
+    expect(lost).toStrictEqual([])
+    expect(p.error).toBeUndefined()
+    expect(p()).toBe(1)
+    expect(await store.pending('k', 0)).toStrictEqual([]) // journaled and acknowledged
+    expect((await store.load('k')).snapshot).toBe(1)
+    p[Symbol.dispose]()
+  })
+
+  it('goes to onLost once the instance has claimed the key back maxReclaims times', async () => {
+    const inner = memoryStore()
+    let loads = 0
+    // another host always wins the race for the key just before each cast lands
+    const store: Store = {
+      ...inner,
+      load: (key) => (loads++, inner.load(key)),
+      append: async (key, epoch, msg, callId, wakeAt) => {
+        await inner.load(key)
+        return inner.append(key, epoch, msg, callId, wakeAt)
+      },
+    }
+    const lost: [string, unknown][] = []
+    const p = spawn(durable(counter, { store, key: (): string => 'k', onLost: (key, msg) => void lost.push([key, msg]) }), undefined)
+    await settle()
+    p.cast({ type: 'work' })
+    await settle()
+    expect(loads).toBe(4) // the first activation and three reclaims
+    expect(lost).toStrictEqual([['k', { type: 'work' }]])
+    expect(p.error).toBeUndefined()
+    p[Symbol.dispose]()
+  })
+
+  it('with maxReclaims 0, is handed to onLost rather than dropped in silence', async () => {
+    const store = memoryStore()
+    const lost: [string, unknown][] = []
+    const p = spawn(durable(counter, { store, key: (): string => 'k', maxReclaims: 0, onLost: (key, msg) => void lost.push([key, msg]) }), undefined)
+    await settle()
+    await store.load('k')
     p.cast({ type: 'work' })
     await settle()
     expect(lost).toStrictEqual([['k', { type: 'work' }]])

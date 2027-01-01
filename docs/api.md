@@ -203,7 +203,7 @@ The protocol, its codec, transports, and both ends of a connection. Isomorphic.
 | `WebSocketTransportOpts` | `{ retryDelay?: number }` |
 | `Connection<S>` | `Registry<S> & { close(): void }` |
 | `Exposable` | The gateway `expose` serves: `lookup(name: string, ...args: unknown[]): unknown`, plus the optional members below. A registry is one. |
-| `ExposeOpts` | `{ maxWatches?: number; lookupRate?: Rate; maxCalls?: number; messageRate?: Rate }`, below; a `Rate` is `{ max: number; perMs: number; burst?: number }`. |
+| `ExposeOpts` | `{ maxWatches?: number; lookupRate?: Rate; maxCalls?: number; messageRate?: Rate; callTimeout?: number }`, below; a `Rate` is `{ max: number; perMs: number; burst?: number }`. |
 | `ClientMsg` / `HostMsg` | The eight protocol ops: `lookup cast call exit` / `yield reply done raise`. |
 
 `Exposable` members:
@@ -222,6 +222,7 @@ The protocol, its codec, transports, and both ends of a connection. Isomorphic.
 | `maxWatches` | no cap | Refs one session may watch at once. A lookup past it raises; a re-lookup on an existing ref is always allowed. |
 | `lookupRate` | no cap | `{ max, perMs, burst? }`: a token bucket for one session's lookups. `max` tokens refill evenly over each `perMs`, up to `burst` (default `max`) held at once; the bucket starts full. A lookup with no token left raises with `retry: true`, which the client retries after a backoff. `@nonchalant/host` sets 100 per 10 s with a burst of `max(1000, maxWatchesPerConnection)`, so a reconnect's re-lookups fit. |
 | `maxCalls` | no cap | Calls one session may have delivered and unanswered at once. A call past it raises with its id before reaching the process. |
+| `callTimeout` | no limit | Milliseconds a call may wait for its answer; past it the call raises `call timed out` with its id and is abandoned (the process's work goes on). |
 | `messageRate` | no cap | A `Rate` over one session's casts and calls together. With no token left a cast is dropped and a call raises with its id. |
 
 ## @nonchalant/durable
@@ -274,7 +275,8 @@ storage port. Isomorphic. [Processes on the server](server.md) is the guide.
 | `migrate` | none | `(old: Json, from: number) => T`: brings a snapshot committed under another version up to date. Required once `version` moves. |
 | `maxAttempts` | no limit | How many times one message may crash the process before it is dead-lettered and the cursor steps past it. |
 | `onPoison` | none | `(key: string, dead: DeadLetter) => void`: told after a message is dead-lettered. |
-| `onLost` | `console.error` | `(key: string, msg: Json) => void`: told of a cast this activation took but could not journal because another activation owns the key; route it to the owner. |
+| `maxReclaims` | `3` | How many times one instance may claim its key back from a later activation to journal casts that activation's fence refused. Each claim is a fresh load and replay, then those casts first. |
+| `onLost` | `console.error` | `(key: string, msg: Json) => void`: told of a cast the fence refused once the instance has used its `maxReclaims`; route it to the owner. |
 | `redeliverAfter` | `30_000` | How long a message may go unacknowledged before its key is due and a `scheduler` wakes it, presuming the activation handling it gone. Set it above your slowest message; a `sleep` sets its own deadline. |
 
 `SchedulerOpts`:
@@ -332,6 +334,7 @@ The Node WebSocket host. [Hosting safely](hosting.md) is the guide.
 | `lookupRate` | `{ max: 100, perMs: 10_000, burst: max(1000, maxWatchesPerConnection) }` | Token bucket for one client's lookups (its scope's `principal`, else its remote address), kept across its reconnects; one with no token left raises to that client. |
 | `totalLookupRate` | `{ max: 1_000, perMs: 1_000, burst: 10_000 }` | The same bucket shared by every connection; one past it raises `host lookup rate exceeded`. |
 | `maxCallsPerConnection` | 256 (`Infinity` for no cap) | Unanswered calls one connection may hold; one past it raises to that client. |
+| `callTimeoutMs` | 60 000 (`Infinity` for no limit) | How long a call waits for its answer; past it the call raises `call timed out` and frees its slot. A call waiting on a person needs more. |
 | `messageRate` | `{ max: 200, perMs: 1_000, burst: 1_000 }` | Token bucket for one connection's casts and calls; past it a cast is dropped and a call raises. |
 | `maxEntries` | 10 000 | Registry cap: past it the least recently looked-up unwatched entries are disposed. `Infinity` for no cap. |
 | `heartbeatMs` | 30 000 (0 disables) | Pings each socket; a missed pong terminates it and releases its watches. |

@@ -236,7 +236,8 @@ claims the key by raising its **epoch**, and every write after it — `append`,
 `putStep`, `commit` — is conditional on that epoch. A write from an activation
 that has since been superseded changes nothing and rejects with `Fenced`; the
 wrapper then stops that activation (it ends, it does not crash, so no supervisor
-restarts it into a fight). That holds when the refusal meets a handler that
+restarts it into a fight; the one exception, below, is an instance holding
+casts the fence kept out of the log). That holds when the refusal meets a handler that
 then throws, too: the attempt it would have recorded belongs to the later
 activation (`findings.test.ts`, "fencedEnds"). Two hosts that both think they
 own a key therefore cannot interleave one log or overwrite each other's
@@ -349,13 +350,21 @@ is how work in flight is stopped.
 A cast is durable once it is journaled, not before. If another activation
 claims the key while a cast's append is in flight (another host's lookup, or
 an explicit `evict()` followed by a new lookup), the append is refused with
-`Fenced`: the old activation no longer owns the log, and it ends. The cast,
-and any it took after, is not delivered there but handed to `onLost(key,
-msg)` (default `console.error`), which is where to route it to the owner —
-a cast through whatever reaches the key's current host. Send a call with a
-`callId` where the sender must know the message landed; a retry under the
-same id is safe. `findings.test.ts` ("lostCasts") pins the report, and the
-model's `fencedCastsReported` checks it. `findings.test.ts`
+`Fenced`: the old activation no longer owns the log, and it stops. The cast
+is not dropped. The instance claims the key back: a fresh `load`, which
+raises the epoch again and replays the log (including whatever the other
+activation journaled meanwhile), and then journals the refused cast, and
+any it took after, before anything new. The other activation is fenced in
+turn at its next write. Two hosts that both keep receiving casts for one key
+can trade it back and forth this way, but each claim journals what it was
+holding, and the fence keeps the log single-writer throughout. An instance
+claims the key back at most `maxReclaims` times (default 3); past that, a
+refused cast goes to `onLost(key, msg)` (default `console.error`), which is
+where to route it to the owner. A call the fence refused is rejected rather
+than carried over; a retry under its `callId` is safe. `findings.test.ts`
+("lostCasts") pins both, `guarantees.test.ts` ("the later load wins the
+log …") shows two hosts, and the model's `castsAccounted`,
+`fencedCastsReclaimed` and `fencedCastsReported` check it. `findings.test.ts`
 ("evictionKeepsCasts") pins the idle-eviction case, and the model's
 `evictionKeepsCasts` checks it (`packages/durable/spec/README.md`).
 

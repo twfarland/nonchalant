@@ -128,6 +128,7 @@ module durable_tx {
     { nondet h = HOSTS.oneOf() nondet newest = Set(true, false).oneOf() all { load(h, newest), tx' = tx } },
     { nondet h = HOSTS.oneOf() nondet m = CASTS.oneOf() all { sendCast(h, m), tx' = tx } },
     { nondet h = HOSTS.oneOf() all { appendCast(h), tx' = tx } },
+    { nondet h = HOSTS.oneOf() all { reclaim(h), tx' = tx } },
     { nondet h = HOSTS.oneOf() all { sendCall(h), tx' = tx } },
     { nondet h = HOSTS.oneOf() all { recallStep(h), tx' = tx } },
     { nondet h = HOSTS.oneOf() stepTx(h) },
@@ -156,6 +157,7 @@ module durable_tx {
         nondet newest = Set(false).oneOf()
         val a = acts.get(h)
         if (canAppend(a)) all { appendCast(h), tx' = tx, drainFor' = drainFor + 1 }
+        else if (canReclaim(a)) all { reclaim(h), tx' = tx, drainFor' = drainFor + 1 }
         else if (canRecall(a)) all { recallStep(h), tx' = tx, drainFor' = drainFor + 1 }
         else if (canTx(a)) all { stepTx(h), drainFor' = drainFor + 1 }
         else if (canRun(a)) all { runEffectTx(h), drainFor' = drainFor + 1 }

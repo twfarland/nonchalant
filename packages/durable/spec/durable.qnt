@@ -22,7 +22,9 @@
 //   throwing; `crash` is the host dying. `sendCast` / `sendCall` are clients;
 //   a cast is taken off the mailbox by `sendCast` and journaled by
 //   `appendCast`, so a registry's `evict` can fall between them (the appender
-//   of an evicted instance runs on as `orphanAppend`).
+//   of an evicted instance runs on as `orphanAppend`). A cast a fence refused
+//   is rescued, and `reclaim` is the same instance claiming the key back to
+//   journal it: a fresh activation on the same host, the rescued casts first.
 // - M3: `tick` moves the clock; `due` is the store's lease-and-read in one
 //   operation followed by the scheduler's lookup on its own host.
 // - `step` is an `any` over all of them. Once `goQuiet` fires, the drain takes
@@ -51,12 +53,13 @@ module durable {
   pure val MAX_ATTEMPTS = 2
   pure val MAX_FAULTS = 2               // host crashes plus handler throws
   pure val MAX_LOADS = 3
+  pure val MAX_RECLAIMS = 1             // maxReclaims: past it a rescued cast goes to onLost
   pure val TRIES = 2                    // times a caller sends the call (a retry reuses the id)
   pure val MAXSEQ = 4                   // two casts and up to TRIES appends of the call
   pure val SEQS = 1.to(MAXSEQ)
   pure val IDX = 0.to(STEPS - 1)
   pure val ALLIDX = (0 - MAX_ATTEMPTS).to(STEPS - 1)  // effect steps and failed attempts
-  pure val ACTS = 1.to(MAX_LOADS + 4)   // activation ids; the drain may load past MAX_LOADS
+  pure val ACTS = 1.to(2 * (MAX_LOADS + 4))  // activation ids; the drain may load past MAX_LOADS, and each may reclaim
   pure val TRIESET = 1.to(TRIES)
   pure val R = 3                        // redeliverAfter
   pure val LEASE = 2                    // the scheduler's lease
@@ -98,6 +101,8 @@ module durable {
     broken: bool,                        // an append was refused
     newest: bool,                        // the process iterates self.latest()
     accepted: List[int],                 // casts taken off the mailbox, oldest first, not yet journaled
+    rescued: List[int],                  // casts a fence refused, for the instance's next activation to journal
+    reclaims: int,                       // times this instance has claimed the key back
     startedAt: int,                      // when the oldest one's append began: its wake is reckoned from then
     outcome: str,                        // "", "crashed", "fenced", "crashedFenced", "evicted"
   }
@@ -125,6 +130,7 @@ module durable {
     leasedUntil: int,                    // the last lease `due` handed out, until a write moves the wake
     wakes: int,                          // keys handed out by `due`
     reported: int,                       // casts refused by a fence and handed to onLost
+    gone: int,                           // casts taken by an instance that died or was replaced before journaling them
   }
 
   // ---------- state ----------
@@ -139,7 +145,7 @@ module durable {
   pure val noAct: Act = {
     live: false, id: 0, epoch: 0, cursor: 0, st: List(), before: List(), lo: 1, hi: 0, handling: 0,
     stage: "ended", idx: 0, recorded: Set(), inflight: false, replies: List(), skipped: Set(),
-    waitingCall: false, broken: false, newest: false, accepted: List(), startedAt: 0, outcome: "",
+    waitingCall: false, broken: false, newest: false, accepted: List(), rescued: List(), reclaims: 0, startedAt: 0, outcome: "",
   }
 
   action init = all {
@@ -155,7 +161,7 @@ module durable {
     ghost' = {
       runs: tuples(SEQS, IDX).mapBy(_ => 0), lost: tuples(SEQS, IDX).mapBy(_ => 0), recLog: Set(),
       staleRuns: ACTS.mapBy(_ => 0), commits: List(), acked: Set(), attempts: SEQS.mapBy(_ => 0),
-      flags: Set(), leasedUntil: NONE, wakes: 0, reported: 0,
+      flags: Set(), leasedUntil: NONE, wakes: 0, reported: 0, gone: 0,
     },
     now' = 0,
     drainFor' = -1,
@@ -269,14 +275,44 @@ module durable {
     { a: take(a0, s1), s: s1 }
   }
 
+  /**
+   * A fenced activation whose instance still has casts to journal: its appender
+   * is draining, or the instance is about to claim the key back. The host's
+   * registry entry is that instance, so nothing else starts there.
+   */
+  pure def reclaiming(a: Act): bool =
+    not(a.live) and a.outcome == "fenced" and (a.accepted.length() > 0 or a.rescued.length() > 0)
+  pure def vacant(a: Act): bool = not(a.live) and not(reclaiming(a))
+  /** A new activation replaces an ended one: casts it still held (a crashed host's) are gone. */
+  pure def replaced(g: Ghost, a: Act): Ghost = { ...g, gone: g.gone + a.accepted.length() + a.rescued.length() }
+
   action load(h: str, newest: bool): bool = {
     val id = world.loads + 1
     val r = activation(store, id, newest)
     all {
-      not(acts.get(h).live),
+      vacant(acts.get(h)),
       world.loads < MAX_LOADS,
       store' = r.s,
       acts' = acts.set(h, r.a),
+      world' = { ...world, loads: id },
+      ghost' = replaced(ghost, acts.get(h)),
+      now' = now,
+    }
+  }
+
+  /**
+   * The instance of a fenced activation claims the key back, because it holds
+   * casts the log refused: a fresh load (restore, replay what is pending) on
+   * the same host, which then journals the rescued casts first, in order.
+   */
+  action reclaim(h: str): bool = {
+    val a = acts.get(h)
+    val id = world.loads + 1
+    val r = activation(store, id, a.newest)
+    all {
+      not(a.live), a.outcome == "fenced", a.accepted.length() == 0, a.rescued.length() > 0,
+      store' = r.s,
+      acts' = acts.set(h, { ...r.a, accepted: a.rescued, startedAt: now, reclaims: a.reclaims + 1 }),
       world' = { ...world, loads: id },
       ghost' = ghost,
       now' = now,
@@ -288,30 +324,41 @@ module durable {
   /** The cast is taken off the mailbox and queued for the serialized appender: nothing is written yet. */
   action sendCast(h: str, m: int): bool = {
     val a = acts.get(h)
+    // a refused append leaves the activation broken, fenced by a later load: it journals
+    // nothing more, and each cast it takes is rescued for the instance's next activation
+    val r = rescue(a, ghost, List(m))
     all {
-      a.live,
+      a.live or reclaiming(a),
       not(world.sent.contains(m)),
-      // a refused append leaves the activation broken, fenced by a later load: it journals
-      // nothing more, and each cast it takes goes straight to onLost
-      acts' = if (a.broken) acts
-        else acts.set(h, { ...a, accepted: a.accepted.append(m), startedAt: if (a.accepted.length() == 0) now else a.startedAt }),
+      acts' = acts.set(h, if (a.broken or not(a.live)) r.a
+        else { ...a, accepted: a.accepted.append(m), startedAt: if (a.accepted.length() == 0) now else a.startedAt }),
       world' = { ...world, sent: world.sent.union(Set(m)) },
-      store' = store, ghost' = if (a.broken) report(ghost, 1) else ghost, now' = now,
+      store' = store, ghost' = if (a.broken or not(a.live)) r.g else ghost, now' = now,
     }
   }
 
   pure def rest(l: List[int]): List[int] = if (l.length() > 0) l.slice(1, l.length()) else List()
 
   /** The appender's turn for the oldest accepted cast: append and push, or break on a fence. */
-  // a cast the log refused (a later load fenced this activation): handed to
-  // onLost, never dropped in silence
+  // a cast the log refused that is not rescued: handed to onLost, never dropped in silence
   pure def report(g: Ghost, n: int): Ghost =
-    if (bug("silentFence")) { ...g, flags: g.flags.union(Set("castSilent")) } else { ...g, reported: g.reported + n }
+    if (n == 0) g
+    else if (bug("silentFence")) { ...g, flags: g.flags.union(Set("castSilent")) } else { ...g, reported: g.reported + n }
+
+  /**
+   * Casts the log refused: kept for the instance's next activation, which
+   * claims the key back to journal them, until it has done so maxReclaims
+   * times; past that, handed to onLost.
+   */
+  pure def rescue(a: Act, g: Ghost, ms: List[int]): { a: Act, g: Ghost } =
+    if (bug("noReclaim") and ms.length() > 0) { a: a, g: { ...report(g, ms.length()), flags: g.flags.union(Set("castNotReclaimed")) } }
+    else if (a.reclaims >= MAX_RECLAIMS) { a: a, g: report(g, ms.length()) }
+    else { a: { ...a, rescued: a.rescued.concat(ms) }, g: g }
 
   /**
    * The appender writes the oldest accepted cast. It runs on after a fenced
    * activation ends; once one append is refused, the casts queued behind it
-   * never reach the store, so all of them are reported together.
+   * never reach the store, so all of them are rescued together.
    */
   action appendCast(h: str): bool = {
     val a = acts.get(h)
@@ -321,12 +368,13 @@ module durable {
     val j = journal(a1, store, world.calls, m, a.startedAt)
     val refused = not(a.live) or a.broken or stale(a1, store)
     val dropped = if (not(a.live) or a.broken) { ...a1, accepted: List() } else { ...j.a, accepted: List() }
+    val r = rescue(dropped, ghost, a.accepted)
     all {
       a.accepted.length() > 0, a.live or a.outcome == "fenced",
       store' = if (not(a.live) or a.broken) store else j.s,
-      acts' = acts.set(h, if (refused) dropped else j.a),
+      acts' = acts.set(h, if (refused) r.a else j.a),
       world' = { ...world, calls: if (not(a.live) or a.broken) world.calls else j.calls },
-      ghost' = if (refused) report(ghost, a.accepted.length()) else ghost, now' = now,
+      ghost' = if (refused) r.g else ghost, now' = now,
     }
   }
 
@@ -515,6 +563,7 @@ module durable {
   /** The durable hold: a message queued or in flight, or a cast taken and not yet journaled. */
   pure def holding(a: Act): bool =
     not(empty(a)) or a.stage == "handling" or (a.accepted.length() > 0 and not(a.broken) and not(bug("evictMidAppend")))
+      or a.rescued.length() > 0
 
   /** What a registry will not evict: the durable hold, or a call core has not answered. */
   def busy(a: Act): bool =
@@ -559,14 +608,15 @@ module durable {
     val leased = { ...store, wake: now + LEASE }
     val id = world.loads + 1
     val r = activation(leased, id, newest)
-    val activates = not(acts.get(h).live) and (world.loads < MAX_LOADS or quiet(drainFor))
+    val activates = vacant(acts.get(h)) and (world.loads < MAX_LOADS or quiet(drainFor))
+    val g = if (activates) replaced(ghost, acts.get(h)) else ghost
     all {
       store.wake != NONE, store.wake <= now,
       store' = if (activates) r.s else leased,
       acts' = if (activates) acts.set(h, r.a) else acts,
       world' = if (activates) { ...world, loads: id } else world,
       ghost' = {
-        ...ghost,
+        ...g,
         wakes: ghost.wakes + 1,
         leasedUntil: now + LEASE,
         flags: if (ghost.leasedUntil != NONE and ghost.leasedUntil > now) ghost.flags.union(Set("doubleWake")) else ghost.flags,
@@ -577,7 +627,8 @@ module durable {
 
   // ---------- the drain: no more faults, fixed priority ----------
 
-  pure def canAppend(a: Act): bool = a.live and a.accepted.length() > 0
+  pure def canAppend(a: Act): bool = (a.live or a.outcome == "fenced") and a.accepted.length() > 0
+  pure def canReclaim(a: Act): bool = not(a.live) and a.outcome == "fenced" and a.accepted.length() == 0 and a.rescued.length() > 0
   pure def canRecall(a: Act): bool = handlingStep(a) and a.idx < STEPS and a.recorded.contains(a.idx)
   pure def canRun(a: Act): bool = handlingStep(a) and a.idx < STEPS and not(a.recorded.contains(a.idx))
   pure def canRecord(a: Act): bool = a.live and a.inflight
@@ -585,7 +636,7 @@ module durable {
   def canNext(a: Act): bool = handlingStep(a) and a.idx == STEPS and (isCall(store, a.handling) implies a.replies.length() >= 1)
   def canLocal(h: str): bool = {
     val a = acts.get(h)
-    canAppend(a) or canRecall(a) or canRun(a) or canRecord(a) or canReply(a) or canNext(a)
+    canAppend(a) or canReclaim(a) or canRecall(a) or canRun(a) or canRecord(a) or canReply(a) or canNext(a)
   }
 
   action goQuiet: bool = all {
@@ -608,6 +659,7 @@ module durable {
         nondet newest = Set(false).oneOf()
         val a = acts.get(h)
         if (canAppend(a)) all { appendCast(h), drainFor' = drainFor + 1 }
+        else if (canReclaim(a)) all { reclaim(h), drainFor' = drainFor + 1 }
         else if (canRecall(a)) all { recallStep(h), drainFor' = drainFor + 1 }
         else if (canRun(a)) all { runEffect(h), drainFor' = drainFor + 1 }
         else if (canRecord(a)) all { recordStep(h), drainFor' = drainFor + 1 }
@@ -630,6 +682,7 @@ module durable {
       { nondet h = HOSTS.oneOf() nondet newest = Set(true, false).oneOf() load(h, newest) },
       { nondet h = HOSTS.oneOf() nondet m = CASTS.oneOf() sendCast(h, m) },
       { nondet h = HOSTS.oneOf() appendCast(h) },
+      { nondet h = HOSTS.oneOf() reclaim(h) },
       { nondet h = HOSTS.oneOf() sendCall(h) },
       { nondet h = HOSTS.oneOf() recallStep(h) },
       { nondet h = HOSTS.oneOf() runEffect(h) },
@@ -717,6 +770,19 @@ module durable {
   val evictionKeepsCasts = not(ghost.flags.contains("castLost"))
   /** A cast a fenced activation took and could not journal is handed to onLost, not dropped. */
   val fencedCastsReported = not(ghost.flags.contains("castSilent"))
+  /** ...and goes to onLost only once the instance has claimed the key back maxReclaims times. */
+  val fencedCastsReclaimed = not(ghost.flags.contains("castNotReclaimed"))
+
+  /**
+   * Every cast sent is journaled once, still held by an instance (taken,
+   * rescued, or an evicted one's appender), handed to onLost, or gone with a
+   * host that died: none vanishes, and none is journaled twice.
+   */
+  val castsAccounted = {
+    val journaled = SEQS.filter(q => q <= store.appended and CASTS.contains(store.msgOf.get(q))).size()
+    val held = HOSTS.fold(0, (n, h) => n + acts.get(h).accepted.length() + acts.get(h).rescued.length())
+    world.sent.size() == journaled + held + world.orphans.length() + ghost.reported + ghost.gone
+  }
 
   /** At most one journaled copy of the call is unacknowledged. */
   val oneCallInFlight = between(store.cursor + 1, store.appended).filter(q => isCall(store, q)).size() <= 1
@@ -744,7 +810,7 @@ module durable {
   val safety = recordedOnce and effectRunsBounded and recordedNeverRerun and staleRunsAtMostOne and cursorMonotonic
     and cursorBounded and staleEpochInert and answerStable and replyAfterCommit and noStrandedWork
     and deadLetterBound and ackedXorDead and deadKeepsCommitted and noIdleWaiter and fencedEnds and oneCallInFlight
-    and startedNeverSkipped and evictionKeepsCasts and fencedCastsReported
+    and startedNeverSkipped and evictionKeepsCasts and fencedCastsReported and fencedCastsReclaimed and castsAccounted
     and oneWakePerLease and redeliveryFenced
 
   val all_ = safety and eventuallyAcknowledged and eventuallyWoken

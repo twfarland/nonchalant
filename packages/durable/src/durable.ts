@@ -82,9 +82,16 @@ export interface DurableOpts<T, Args, S extends Store = Store> {
   /** Told after a message is dead-lettered. */
   onPoison?: (key: string, dead: DeadLetter) => void
   /**
-   * Told of a cast this activation took but could not journal because another
-   * activation owns the key (its append was refused with `Fenced`): the cast
-   * is not delivered here, so route it to the owner. Default: `console.error`.
+   * How many times one instance may claim its key back from a later
+   * activation to journal casts that activation's fence refused (an append
+   * refused with `Fenced`, or a cast that arrived after). Each claim is a fresh
+   * load that replays the log, then journals those casts first. Default 3.
+   */
+  maxReclaims?: number
+  /**
+   * Told of a cast refused by a fence once the instance has used its
+   * `maxReclaims`: the cast is not delivered here, so route it to the owner.
+   * Default: `console.error`.
    */
   onLost?: (key: string, msg: Json) => void
   /**
@@ -148,7 +155,7 @@ export function durable<T extends Json, In extends Json | DurableCall, Args>(
   proc: (self: Self<In>, args: Args, durable: DurableTx<T, unknown>) => AsyncGenerator<T>,
   opts: DurableOpts<T, Args>,
 ): Proc<T, In, Args> {
-  const { store, now = Date.now, version = 0, migrate, maxAttempts = Infinity, redeliverAfter = 30_000 } = opts
+  const { store, now = Date.now, version = 0, migrate, maxAttempts = Infinity, redeliverAfter = 30_000, maxReclaims = 3 } = opts
   const transactional = 'stepTx' in store ? (store as TransactionalStore<unknown>) : undefined
 
   return async function* (self: Self<In>, args: Args): AsyncGenerator<T> {
@@ -157,328 +164,397 @@ export function durable<T extends Json, In extends Json | DurableCall, Args>(
       if (opts.onLost !== undefined) opts.onLost(key, msg)
       else console.error(`nonchalant/durable: a cast to '${key}' was not journaled: another activation owns the key`, msg)
     }
-    const loaded = await store.load(key)
-    const { epoch } = loaded
 
-    let cursor = loaded.cursor
-    let latest = restore(loaded, version, migrate, key)
-
-    let current: Logged | undefined // the message in flight
-    let handling = 0 // its seq; 0 before the first one
-    let before: T | undefined // the state it was handed out against
-    let inside = false // true while user code handles it: a throw now is the message's fault
-    let stepIndex = 0
-    let recorded: StepRecord[] = []
-    let answers: [string, Json][] = []
-    let skipped: string[] = [] // callIds latest() passed over to take the message in flight
-
-    // journaled messages waiting for the process; one reader, ended by the signal
-    const inbox: Logged[] = []
-    const replayed = new Set<number>() // seqs that were pending at load, until latest() has checked them
-    let wake = (): void => {}
-
-    // Busy while a message is unacknowledged, or taken and not yet journaled:
-    // a registry must not evict work in flight, and an eviction before the
-    // append lands lets the next activation's load fence it, losing the cast.
-    // Not while parked on a sleep, whose journaled deadline wakes the key
-    // wherever it is, so a sleeping process may leave memory.
-    let hold: Disposable | undefined
-    let sleeping = false
-    let unjournaled = 0 // messages taken off the mailbox whose append has not settled
-    const holdWhileWorking = (): void => {
-      const working = !self.signal.aborted && (unjournaled > 0 || (!sleeping && (inbox.length > 0 || handling > cursor)))
-      if (working && hold === undefined) hold = self.busy()
-      else if (!working && hold !== undefined) {
-        hold[Symbol.dispose]()
-        hold = undefined
-      }
+    // Messages a fence kept out of the log, in the order they came. The
+    // instance claims the key back (a fresh load and replay) and journals them
+    // first, so a cast that reached a superseded activation still lands. A
+    // call refused by the fence is rejected instead: its caller retries under
+    // its callId.
+    const rescued: In[] = []
+    let reclaims = 0
+    const giveUp = (msg: In, e: unknown): void => {
+      if (isCall(msg)) (msg as unknown as { reply: Reply }).reply(Promise.reject(e))
+      else lost(msg as Json)
+    }
+    const rescue = (msg: In, e: unknown): void => {
+      if (reclaims < maxReclaims) rescued.push(msg)
+      else giveUp(msg, e)
     }
 
-    const push = (logged: Logged): void => {
-      inbox.push(logged)
-      holdWhileWorking()
-      wake()
-    }
-    self.signal.addEventListener('abort', () => wake(), { once: true })
-
-    // callers waiting on an answer; a replayed call starts with none, so a
-    // retry under its id attaches instead of being journaled twice
-    const waiting = new Map<string, Reply[]>()
-    const settle = (callId: string, answer: Json): void => {
-      for (const reply of waiting.get(callId) ?? []) reply(answer)
-      waiting.delete(callId)
-    }
-    // core rejects a call its mailbox lets go of undelivered; latest() is the durable mailbox doing that
-    const drop = (callId: string): void => {
-      for (const reply of waiting.get(callId) ?? []) reply(Promise.reject(new Error('nonchalant/durable: call dropped — latest() passed over it')))
-      waiting.delete(callId)
-    }
-
-    // a store failure is never the message's fault, so it must not count as an attempt
-    const write = <R>(p: Promise<R>): Promise<R> =>
-      p.catch((e: unknown) => {
-        inside = false
-        throw e
-      })
-
-    // everything the log holds past the cursor goes in first, in order: a
-    // restart is a redelivery, not a special mode
-    for (const logged of await store.pending(key, cursor)) {
-      if (logged.callId !== undefined) waiting.set(logged.callId, [])
-      replayed.add(logged.seq)
-      push(logged)
-    }
-
-    // How many queued messages latest() takes: all of them, or up to the
-    // oldest one an earlier activation started, whose recorded steps would
-    // otherwise stand with the rest never run (two can have started: a
-    // latest() activation that died, then a plain one). Only a replayed
-    // message can have started, and one found unstarted stays so: nothing
-    // else writes its steps.
-    const upToStarted = async (): Promise<number> => {
-      for (let i = 0; i < inbox.length; i++) {
-        const { seq } = inbox[i] as Logged
-        if (!replayed.has(seq)) continue
-        replayed.delete(seq)
-        if ((await store.steps(key, seq)).length > 0) return i + 1
-      }
-      return inbox.length
-    }
-
-    // A store that will not accept a message must crash the process rather than
-    // drop it: handling a message that was never written down is the one thing
-    // durability cannot survive. The rejection is raced against delivery below,
-    // so it surfaces the next time the process asks for a message.
-    // The appender runs beside the message in flight, so its failure does not
-    // touch `inside`: a handler that throws after it still threw on its own.
-    let broken = false
-    let superseded = false // an append was refused with Fenced: the key is another activation's
-    let fail: (e: unknown) => void = () => {}
-    const failed = new Promise<never>((_, reject) => {
-      fail = reject
-    })
-    void failed.catch(() => {}) // nobody may be racing it yet
-
-    // one serialized appender, so the log order is the delivery order for both
-    // outside messages and the process's own self-casts
-    let appending: Promise<void> = Promise.resolve()
-    // Casts taken once the log refuses writes were never written down, and
-    // core keeps a crashed instance's queued casts for its restart: so they go
-    // back to the mailbox when this instance ends, in the order they came.
-    // Calls need nothing: the crash rejects every call it leaves unanswered.
+    // Casts taken once the log refuses writes for any other reason were never
+    // written down, and core keeps a crashed instance's queued casts for its
+    // restart: so they go back to the mailbox when this instance ends, in the
+    // order they came. Calls need nothing: the crash rejects every call it
+    // leaves unanswered.
     const held: In[] = []
-    const keep = (msg: In): void => {
-      if (isCall(msg)) return
-      // superseded: this instance ends without restarting, so the owner must get it
-      if (superseded) lost(msg as Json)
-      else if (self.signal.aborted) self.cast(msg)
-      else held.push(msg)
-    }
-    // one reader of the outside mailbox; on abort it lets go before the casts
-    // go back, so it does not take the first of them and requeue it last
+    // one reader of the outside mailbox for the instance's whole life, handing
+    // each message to the current activation's appender; between activations
+    // the fence still holds, so a message is rescued for the next one
     const inbound = self[Symbol.asyncIterator]()
-    self.signal.addEventListener('abort', () => {
-      void inbound.return?.()
-      for (const msg of held.splice(0)) if (superseded) lost(msg as Json)
-      else self.cast(msg)
-    }, { once: true })
-    const journal = (msg: In): void => {
-      unjournaled++
-      holdWhileWorking()
-      appending = appending.then(async () => {
-        if (broken) return keep(msg)
-        try {
-          const { reply, callId } = msg as { reply?: Reply; callId?: unknown }
-          if (!isCall(msg) || typeof reply !== 'function') {
-            push({ seq: await store.append(key, epoch, msg as Json, undefined, now() + redeliverAfter), msg: msg as Json })
-            return
-          }
-          // enforced here as well as in the types: a call journaled without an
-          // id could never be answered from the record, and its reply would be
-          // replayed as data
-          if (typeof callId !== 'string') return reply(Promise.reject(new Error('nonchalant/durable: a call needs a callId')))
-          const attached = waiting.get(callId)
-          if (attached !== undefined) return void attached.push(reply) // already in flight under this id
-          waiting.set(callId, [reply])
-          const answered = await store.result(key, callId)
-          if (answered !== undefined) return settle(callId, answered) // asked and answered before: no work, no log entry
-          const plain = plainly(msg as object)
-          push({ seq: await store.append(key, epoch, plain, callId, now() + redeliverAfter), msg: plain, callId })
-        } catch (e) {
-          broken = true
-          // Fenced: the key is another activation's, and this cast was never
-          // written down, so it is not delivered (docs/server.md)
-          if (e instanceof Fenced) {
-            superseded = true
-            if (!isCall(msg)) lost(msg as Json)
-          } else keep(msg)
-          fail(e)
-        } finally {
-          unjournaled--
-          holdWhileWorking()
-        }
-      })
-    }
-
-    void (async () => {
+    let sink: ((msg: In) => void) | undefined
+    let reading = false
+    const read = async (): Promise<void> => {
       for (let r = await inbound.next(); !r.done; r = await inbound.next()) {
         // taken in the turn this instance ended: it belongs to the next one
         if (self.signal.aborted) return self.cast(r.value)
-        journal(r.value)
+        if (sink !== undefined) sink(r.value)
+        else rescue(r.value, new Fenced(key))
       }
-    })()
+    }
+    // on abort the reader lets go before the casts go back, so it does not
+    // take the first of them and requeue it last
+    self.signal.addEventListener('abort', () => {
+      void inbound.return?.()
+      for (const msg of held.splice(0)) self.cast(msg)
+      for (const msg of rescued.splice(0)) giveUp(msg, self.signal.reason)
+    }, { once: true })
 
-    // A dead letter records no answers, so it releases none: a caller is told
-    // only what a commit wrote down. Calls latest() passed over are dropped
-    // once the commit that acknowledges them lands.
-    const commit = async (dead?: DeadLetter): Promise<void> => {
-      if (handling <= cursor) return
-      const results = dead === undefined ? answers : []
-      const passed = skipped
-      answers = []
-      skipped = []
-      const wakeAt = now() + redeliverAfter // for the messages queued behind this one, if any
-      await write(store.commit(key, epoch, dead === undefined
-        ? { snapshot: latest, version, cursor: handling, results, wakeAt }
-        : { snapshot: before, version, cursor: handling, results, dead, wakeAt }))
-      cursor = handling
-      for (const [callId, answer] of results) settle(callId, answer)
-      for (const callId of passed) drop(callId)
+    // between a fence and the reclaim that follows it, the rescued casts hold
+    // the instance as their appends would
+    let gap: Disposable | undefined
+    for (;;) {
+      if (!(yield* activation())) return
+      reclaims++
+      gap = self.busy()
     }
 
-    // `newest` skips to the last message queued; the ones it passes over are acknowledged with it
-    const deliver = (newest: boolean): AsyncIterator<In> => ({
-      async next(): Promise<IteratorResult<In>> {
-        inside = false
-        await commit() // asking for the next message is what finishes the last one
-        holdWhileWorking()
-        while (inbox.length === 0 && !self.signal.aborted)
-          await Promise.race([new Promise<void>((resolve) => (wake = resolve)), failed])
-        if (self.signal.aborted) return { value: undefined as never, done: true }
-        const taken = newest ? inbox.splice(0, await upToStarted()) : [inbox.shift() as Logged]
-        current = taken.pop() as Logged
-        for (const passed of taken) if (passed.callId !== undefined) skipped.push(passed.callId)
-        const { seq, msg, callId } = current
-        handling = seq
-        before = latest
-        stepIndex = 0
-        recorded = await store.steps(key, seq)
-        inside = true
-        // a call's reply is recorded with the commit, and released once it lands;
-        // the first one counts, as with core's reply
-        let replied = false
-        const reply = (res: Json): void => {
-          if (replied || callId === undefined) return
-          replied = true
-          answers.push([callId, res])
+    // One activation: load (raising the epoch), replay, serve. Returns true
+    // when a fence ended it with messages rescued, for the loop to claim the
+    // key back and journal them.
+    async function* activation(): AsyncGenerator<T, boolean> {
+      const loaded = await store.load(key)
+      const { epoch } = loaded
+
+      let cursor = loaded.cursor
+      let latest = restore(loaded, version, migrate, key)
+
+      let current: Logged | undefined // the message in flight
+      let handling = 0 // its seq; 0 before the first one
+      let before: T | undefined // the state it was handed out against
+      let inside = false // true while user code handles it: a throw now is the message's fault
+      let stepIndex = 0
+      let recorded: StepRecord[] = []
+      let answers: [string, Json][] = []
+      let skipped: string[] = [] // callIds latest() passed over to take the message in flight
+
+      // journaled messages waiting for the process; one reader, ended by the signal
+      const inbox: Logged[] = []
+      const replayed = new Set<number>() // seqs that were pending at load, until latest() has checked them
+      let wake = (): void => {}
+
+      // Busy while a message is unacknowledged, or taken and not yet journaled:
+      // a registry must not evict work in flight, and an eviction before the
+      // append lands lets the next activation's load fence it, losing the cast.
+      // Not while parked on a sleep, whose journaled deadline wakes the key
+      // wherever it is, so a sleeping process may leave memory.
+      let hold: Disposable | undefined
+      let sleeping = false
+      let unjournaled = 0 // messages taken off the mailbox whose append has not settled
+      const holdWhileWorking = (): void => {
+        const working = !self.signal.aborted && (unjournaled > 0 || rescued.length > 0 || (!sleeping && (inbox.length > 0 || handling > cursor)))
+        if (working && hold === undefined) hold = self.busy()
+        else if (!working && hold !== undefined) {
+          hold[Symbol.dispose]()
+          hold = undefined
         }
-        return { value: (callId === undefined ? inertCast(msg) : { ...(msg as object), reply }) as In, done: false }
-      },
-    })
-
-    const inner: Self<In> = {
-      signal: self.signal,
-      cast: journal,
-      spawn: self.spawn,
-      busy: self.busy,
-      latest: () => ({ [Symbol.asyncIterator]: () => deliver(true) }),
-      [Symbol.asyncIterator]: () => deliver(false),
-    }
-
-    // `wakes`: the result is a deadline, and the key is due at it — so a
-    // scheduler activates it even if nothing looks it up
-    const step = async <R extends Json>(name: string, fn: (idempotencyKey: string) => R | Promise<R>, wakes?: true): Promise<R> => {
-      const seq = handling
-      const index = stepIndex++
-      const done = recall(recorded, index, name, key, seq)
-      if (done !== undefined) {
-        // a failed attempt since moved the wake to "at once": a deadline still
-        // ahead puts it back, or the key is woken every lease until then
-        if (wakes && (done.result as number) > now()) await write(store.putStep(key, epoch, seq, index, name, done.result, done.result as number))
-        return done.result as R
       }
-      self.signal.throwIfAborted() // disposed: the next activation runs it, not this one
-      const result = await fn(`${key}#${seq}#${index}`)
-      await write(store.putStep(key, epoch, seq, index, name, result, wakes && (result as number)))
-      return result
-    }
 
-    const local = async <R extends Json>(name: string, fn: (tx: unknown) => R): Promise<R> => {
-      if (transactional === undefined) throw new Error(`nonchalant/durable: local step '${name}' needs a TransactionalStore`)
-      const seq = handling
-      const index = stepIndex++
-      const done = recall(recorded, index, name, key, seq)
-      if (done !== undefined) return done.result as R
-      self.signal.throwIfAborted()
-      let thrown: { error: unknown } | undefined
-      try {
-        return (await transactional.stepTx(key, epoch, seq, index, name, (tx) => {
+      const push = (logged: Logged): void => {
+        inbox.push(logged)
+        holdWhileWorking()
+        wake()
+      }
+      self.signal.addEventListener('abort', () => wake(), { once: true })
+
+      // callers waiting on an answer; a replayed call starts with none, so a
+      // retry under its id attaches instead of being journaled twice
+      const waiting = new Map<string, Reply[]>()
+      const settle = (callId: string, answer: Json): void => {
+        for (const reply of waiting.get(callId) ?? []) reply(answer)
+        waiting.delete(callId)
+      }
+      // core rejects a call its mailbox lets go of undelivered; latest() is the durable mailbox doing that
+      const drop = (callId: string): void => {
+        for (const reply of waiting.get(callId) ?? []) reply(Promise.reject(new Error('nonchalant/durable: call dropped — latest() passed over it')))
+        waiting.delete(callId)
+      }
+
+      // a store failure is never the message's fault, so it must not count as an attempt
+      const write = <R>(p: Promise<R>): Promise<R> =>
+        p.catch((e: unknown) => {
+          inside = false
+          throw e
+        })
+
+      // everything the log holds past the cursor goes in first, in order: a
+      // restart is a redelivery, not a special mode
+      for (const logged of await store.pending(key, cursor)) {
+        if (logged.callId !== undefined) waiting.set(logged.callId, [])
+        replayed.add(logged.seq)
+        push(logged)
+      }
+
+      // How many queued messages latest() takes: all of them, or up to the
+      // oldest one an earlier activation started, whose recorded steps would
+      // otherwise stand with the rest never run (two can have started: a
+      // latest() activation that died, then a plain one). Only a replayed
+      // message can have started, and one found unstarted stays so: nothing
+      // else writes its steps.
+      const upToStarted = async (): Promise<number> => {
+        for (let i = 0; i < inbox.length; i++) {
+          const { seq } = inbox[i] as Logged
+          if (!replayed.has(seq)) continue
+          replayed.delete(seq)
+          if ((await store.steps(key, seq)).length > 0) return i + 1
+        }
+        return inbox.length
+      }
+
+      // A store that will not accept a message must crash the process rather than
+      // drop it: handling a message that was never written down is the one thing
+      // durability cannot survive. The rejection is raced against delivery below,
+      // so it surfaces the next time the process asks for a message.
+      // The appender runs beside the message in flight, so its failure does not
+      // touch `inside`: a handler that throws after it still threw on its own.
+      let broken = false
+      let superseded: Fenced | undefined // an append was refused with Fenced: the key is another activation's
+      let fail: (e: unknown) => void = () => {}
+      const failed = new Promise<never>((_, reject) => {
+        fail = reject
+      })
+      void failed.catch(() => {}) // nobody may be racing it yet
+
+      // one serialized appender, so the log order is the delivery order for both
+      // outside messages and the process's own self-casts
+      let appending: Promise<void> = Promise.resolve()
+      // calls taken after the fence, never journaled: rejected when this activation ends
+      const refused: Reply[] = []
+      const keep = (msg: In): void => {
+        if (superseded !== undefined) {
+          if (isCall(msg)) refused.push((msg as unknown as { reply: Reply }).reply)
+          else rescue(msg, superseded)
+        } else if (isCall(msg)) return
+        else if (self.signal.aborted) self.cast(msg)
+        else held.push(msg)
+      }
+      const journal = (msg: In): void => {
+        unjournaled++
+        holdWhileWorking()
+        appending = appending.then(async () => {
+          if (broken) return keep(msg)
           try {
-            const result = fn(tx)
-            if (typeof (result as { then?: unknown } | null)?.then === 'function')
-              throw new Error(`nonchalant/durable: local step '${name}' returned a promise; its transaction cannot span an await`)
-            return result
+            const { reply, callId } = msg as { reply?: Reply; callId?: unknown }
+            if (!isCall(msg) || typeof reply !== 'function') {
+              push({ seq: await store.append(key, epoch, msg as Json, undefined, now() + redeliverAfter), msg: msg as Json })
+              return
+            }
+            // enforced here as well as in the types: a call journaled without an
+            // id could never be answered from the record, and its reply would be
+            // replayed as data
+            if (typeof callId !== 'string') return reply(Promise.reject(new Error('nonchalant/durable: a call needs a callId')))
+            const attached = waiting.get(callId)
+            if (attached !== undefined) return void attached.push(reply) // already in flight under this id
+            waiting.set(callId, [reply])
+            const answered = await store.result(key, callId)
+            if (answered !== undefined) return settle(callId, answered) // asked and answered before: no work, no log entry
+            const plain = plainly(msg as object)
+            push({ seq: await store.append(key, epoch, plain, callId, now() + redeliverAfter), msg: plain, callId })
           } catch (e) {
-            thrown = { error: e }
-            throw e
+            broken = true
+            // Fenced: the key is another activation's, and this cast was never
+            // written down; it is rescued for the reclaim (docs/server.md). A
+            // call's waiter is rejected with the rest when this activation ends.
+            if (e instanceof Fenced) {
+              superseded = e
+              if (!isCall(msg)) rescue(msg, e)
+            } else keep(msg)
+            fail(e)
+          } finally {
+            unjournaled--
+            holdWhileWorking()
           }
-        })) as R
-      } catch (e) {
-        // fn's own throw is the message's fault; anything else is the store's
-        if (thrown === undefined || thrown.error !== e) inside = false
-        throw e
+        })
       }
-    }
 
-    const ctx: DurableTx<T, unknown> = {
-      restored: latest,
-      step: (name, fn) => step(name, fn),
-      call: (name, fn) => step(name, fn),
-      local,
-      sleep: async (name, ms) => {
-        const left = (await step(`${name}:deadline`, () => now() + ms, true)) - now()
-        if (left <= 0) return
-        sleeping = true
-        holdWhileWorking()
-        try {
-          await delay(left, self.signal)
-        } finally {
-          sleeping = false
+      // the rescued go in first, behind only what the log already held
+      sink = journal
+      for (const msg of rescued.splice(0)) journal(msg)
+      gap?.[Symbol.dispose]()
+      gap = undefined
+      if (!reading) {
+        reading = true
+        void read()
+      }
+
+      // A dead letter records no answers, so it releases none: a caller is told
+      // only what a commit wrote down. Calls latest() passed over are dropped
+      // once the commit that acknowledges them lands.
+      const commit = async (dead?: DeadLetter): Promise<void> => {
+        if (handling <= cursor) return
+        const results = dead === undefined ? answers : []
+        const passed = skipped
+        answers = []
+        skipped = []
+        const wakeAt = now() + redeliverAfter // for the messages queued behind this one, if any
+        await write(store.commit(key, epoch, dead === undefined
+          ? { snapshot: latest, version, cursor: handling, results, wakeAt }
+          : { snapshot: before, version, cursor: handling, results, dead, wakeAt }))
+        cursor = handling
+        for (const [callId, answer] of results) settle(callId, answer)
+        for (const callId of passed) drop(callId)
+      }
+
+      // `newest` skips to the last message queued; the ones it passes over are acknowledged with it
+      const deliver = (newest: boolean): AsyncIterator<In> => ({
+        async next(): Promise<IteratorResult<In>> {
+          inside = false
+          await commit() // asking for the next message is what finishes the last one
           holdWhileWorking()
-        }
-      },
-    }
-
-    try {
-      for await (const value of proc(inner, args, ctx)) {
-        latest = value
-        yield value
-      }
-      await commit() // a process that returns acknowledges its last message
-    } catch (e) {
-      // superseded by a later activation: stop, and leave the key to it
-      if (e instanceof Fenced || superseded) return
-      // a host dying outright, or disposal, is not counted as an attempt
-      if (inside && maxAttempts !== Infinity && !self.signal.aborted) {
-        const attempt = nextAttempt(recorded, maxAttempts)
-        const error = String(e)
-        try {
-          // due at once: a scheduler redelivers it where no supervisor restarts it
-          if (attempt !== undefined) await write(store.putStep(key, epoch, handling, -attempt, 'attempt', error, now()))
-          else {
-            const dead = { ...(current as Logged), error }
-            await commit(dead)
-            opts.onPoison?.(key, dead)
+          while (inbox.length === 0 && !self.signal.aborted)
+            await Promise.race([new Promise<void>((resolve) => (wake = resolve)), failed])
+          if (self.signal.aborted) return { value: undefined as never, done: true }
+          const taken = newest ? inbox.splice(0, await upToStarted()) : [inbox.shift() as Logged]
+          current = taken.pop() as Logged
+          for (const passed of taken) if (passed.callId !== undefined) skipped.push(passed.callId)
+          const { seq, msg, callId } = current
+          handling = seq
+          before = latest
+          stepIndex = 0
+          recorded = await store.steps(key, seq)
+          inside = true
+          // a call's reply is recorded with the commit, and released once it lands;
+          // the first one counts, as with core's reply
+          let replied = false
+          const reply = (res: Json): void => {
+            if (replied || callId === undefined) return
+            replied = true
+            answers.push([callId, res])
           }
-        } catch (f) {
-          // superseded while handling it: the attempt is the later activation's to count
-          if (f instanceof Fenced) return
-          throw f
+          return { value: (callId === undefined ? inertCast(msg) : { ...(msg as object), reply }) as In, done: false }
+        },
+      })
+
+      const inner: Self<In> = {
+        signal: self.signal,
+        cast: journal,
+        spawn: self.spawn,
+        busy: self.busy,
+        latest: () => ({ [Symbol.asyncIterator]: () => deliver(true) }),
+        [Symbol.asyncIterator]: () => deliver(false),
+      }
+
+      // `wakes`: the result is a deadline, and the key is due at it — so a
+      // scheduler activates it even if nothing looks it up
+      const step = async <R extends Json>(name: string, fn: (idempotencyKey: string) => R | Promise<R>, wakes?: true): Promise<R> => {
+        const seq = handling
+        const index = stepIndex++
+        const done = recall(recorded, index, name, key, seq)
+        if (done !== undefined) {
+          // a failed attempt since moved the wake to "at once": a deadline still
+          // ahead puts it back, or the key is woken every lease until then
+          if (wakes && (done.result as number) > now()) await write(store.putStep(key, epoch, seq, index, name, done.result, done.result as number))
+          return done.result as R
+        }
+        self.signal.throwIfAborted() // disposed: the next activation runs it, not this one
+        const result = await fn(`${key}#${seq}#${index}`)
+        await write(store.putStep(key, epoch, seq, index, name, result, wakes && (result as number)))
+        return result
+      }
+
+      const local = async <R extends Json>(name: string, fn: (tx: unknown) => R): Promise<R> => {
+        if (transactional === undefined) throw new Error(`nonchalant/durable: local step '${name}' needs a TransactionalStore`)
+        const seq = handling
+        const index = stepIndex++
+        const done = recall(recorded, index, name, key, seq)
+        if (done !== undefined) return done.result as R
+        self.signal.throwIfAborted()
+        let thrown: { error: unknown } | undefined
+        try {
+          return (await transactional.stepTx(key, epoch, seq, index, name, (tx) => {
+            try {
+              const result = fn(tx)
+              if (typeof (result as { then?: unknown } | null)?.then === 'function')
+                throw new Error(`nonchalant/durable: local step '${name}' returned a promise; its transaction cannot span an await`)
+              return result
+            } catch (e) {
+              thrown = { error: e }
+              throw e
+            }
+          })) as R
+        } catch (e) {
+          // fn's own throw is the message's fault; anything else is the store's
+          if (thrown === undefined || thrown.error !== e) inside = false
+          throw e
         }
       }
-      throw e
-    } finally {
-      hold?.[Symbol.dispose]()
+
+      const ctx: DurableTx<T, unknown> = {
+        restored: latest,
+        step: (name, fn) => step(name, fn),
+        call: (name, fn) => step(name, fn),
+        local,
+        sleep: async (name, ms) => {
+          const left = (await step(`${name}:deadline`, () => now() + ms, true)) - now()
+          if (left <= 0) return
+          sleeping = true
+          holdWhileWorking()
+          try {
+            await delay(left, self.signal)
+          } finally {
+            sleeping = false
+            holdWhileWorking()
+          }
+        },
+      }
+
+      // Superseded: this activation stops. Its waiting callers are rejected
+      // (core rejects a call a process ends on, and this instance may live
+      // on), and it claims the key back only if the fence kept messages out.
+      const stop = async (fence: Fenced): Promise<boolean> => {
+        superseded = fence
+        sink = undefined
+        broken = true
+        for (const replies of waiting.values()) for (const reply of replies) reply(Promise.reject(fence))
+        waiting.clear()
+        for (const reply of refused.splice(0)) reply(Promise.reject(fence))
+        await appending // what the appender still held lands in rescued, or in refused
+        for (const reply of refused.splice(0)) reply(Promise.reject(fence))
+        return rescued.length > 0 && !self.signal.aborted
+      }
+
+      try {
+        for await (const value of proc(inner, args, ctx)) {
+          latest = value
+          yield value
+        }
+        await commit() // a process that returns acknowledges its last message
+      } catch (e) {
+        // superseded by a later activation: this activation stops, and its
+        // instance claims the key back only if the fence kept messages out
+        if (e instanceof Fenced || superseded !== undefined) return await stop(superseded ?? (e as Fenced))
+        // a host dying outright, or disposal, is not counted as an attempt
+        if (inside && maxAttempts !== Infinity && !self.signal.aborted) {
+          const attempt = nextAttempt(recorded, maxAttempts)
+          const error = String(e)
+          try {
+            // due at once: a scheduler redelivers it where no supervisor restarts it
+            if (attempt !== undefined) await write(store.putStep(key, epoch, handling, -attempt, 'attempt', error, now()))
+            else {
+              const dead = { ...(current as Logged), error }
+              await commit(dead)
+              opts.onPoison?.(key, dead)
+            }
+          } catch (f) {
+            // superseded while handling it: the attempt is the later activation's to count
+            if (f instanceof Fenced) return await stop(f)
+            throw f
+          }
+        }
+        throw e
+      } finally {
+        hold?.[Symbol.dispose]()
+      }
+      return false
     }
   }
 }
