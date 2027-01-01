@@ -10,12 +10,14 @@ import { errorJson } from './screen.ts'
 
 export interface HostProcess extends ProcessBase<unknown> {
   cast?(msg: unknown): void
-  call?(msg: unknown): Promise<unknown>
+  call?(msg: unknown, opts?: { signal?: AbortSignal }): Promise<unknown>
 }
 
 export interface Watch {
   name: string
   proc: HostProcess
+  /** Aborted when the watch stops: the calls made through it are abandoned then. */
+  calls: AbortSignal
   stop(): void
 }
 
@@ -33,11 +35,14 @@ export function openWatch(
 ): Watch {
   const it = proc[Symbol.asyncIterator]()
   let active = true
+  const calls = new AbortController()
   const watch: Watch = {
     name,
     proc,
+    calls: calls.signal,
     stop: () => {
       active = false
+      calls.abort(new Error('caller gone'))
       void it.return?.()
     },
   }

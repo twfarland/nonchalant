@@ -199,7 +199,9 @@ export function expose(reg: Exposable, transport: Transport, opts?: ExposeOpts):
           }
           let answer: Promise<unknown>
           try {
-            answer = w.proc.call(m)
+            // the client is gone once the watch stops: an answer nobody will read
+            // must not hold the process busy, or pile up across reconnects
+            answer = w.proc.call(m, { signal: w.calls })
           } catch (e) {
             answer = Promise.reject(e) // a gateway's call that throws at once still answers this id
           }

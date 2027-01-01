@@ -98,3 +98,55 @@ describe('disposing a process holding a call it took', () => {
     expect(await outcome).toBe('nonchalant: process disposed')
   })
 })
+
+describe('a call abandoned through its signal', () => {
+  type Msg = Call<{ type: 'get' }, number>
+  const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms))
+
+  it('rejects with the signal’s reason, and the body’s later reply goes nowhere', async () => {
+    let answer: (() => void) | undefined
+    const p = spawn(async function* (self: Self<Msg>) {
+      for await (const msg of self) answer = () => msg.reply(1)
+    }, undefined, { initial: 0 })
+    const ctl = new AbortController()
+    const outcome = p.call({ type: 'get' }, { signal: ctl.signal }).then(() => 'resolved', (e: Error) => e.message)
+    await tick()
+    ctl.abort(new Error('caller gone'))
+    expect(await outcome).toBe('caller gone')
+    answer?.()
+    p[Symbol.dispose]()
+  })
+
+  it('rejects at once when the signal is already aborted, and the message is never sent', async () => {
+    let taken = 0
+    const p = spawn(async function* (self: Self<Msg>) {
+      for await (const _msg of self) taken++
+    }, undefined, { initial: 0 })
+    const outcome = p.call({ type: 'get' }, { signal: AbortSignal.abort(new Error('late')) }).then(() => 'resolved', (e: Error) => e.message)
+    expect(await outcome).toBe('late')
+    await tick()
+    expect(taken).toBe(0)
+    p[Symbol.dispose]()
+  })
+
+  it('stops holding the process busy, so an idle registry entry is evicted once its unanswered call is abandoned', async () => {
+    const log: string[] = []
+    const reg = registry({
+      silent: define(async function* (self: Self<Msg>) {
+        try {
+          yield 0
+          for await (const _msg of self) void _msg // never answers
+        } finally {
+          log.push('disposed')
+        }
+      }, { evict: 20 }),
+    })
+    const ctl = new AbortController()
+    void reg.lookup('silent', undefined).call({ type: 'get' }, { signal: ctl.signal }).catch(() => {})
+    await sleep(60)
+    expect(log).toEqual([]) // the unanswered call holds it
+    ctl.abort(new Error('caller gone'))
+    await sleep(60)
+    expect(log).toEqual(['disposed'])
+  })
+})

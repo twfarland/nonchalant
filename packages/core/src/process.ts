@@ -30,7 +30,7 @@ import { Mailbox, selfFor } from './mailbox.ts'
 import { currentScope, resumeWithin, withScope, type ProcessCore } from './scope.ts'
 import { crashHandler, sink } from './instrument.ts'
 import { rejectAll, rejectDropped, retainCasts, type PendingCalls } from './calls.ts'
-import type { Proc, Process, Self, SpawnOpts } from './types.ts'
+import type { CallOpts, Proc, Process, Self, SpawnOpts } from './types.ts'
 
 export type { SpawnOpts }
 
@@ -277,23 +277,37 @@ export function spawnProcess<T, In, A>(
 
   const read = (): T | undefined => src() as unknown as T | undefined
 
-  const call = (msg: Record<string, unknown>): Promise<unknown> =>
+  const call = (msg: Record<string, unknown>, callOpts?: CallOpts): Promise<unknown> =>
     new Promise((resolve, reject) => {
       if (phase !== 'running') {
         reject(new Error(`nonchalant: call on ${phase} process`))
         return
       }
+      const signal = callOpts?.signal
+      if (signal?.aborted) {
+        reject(signal.reason)
+        return
+      }
       const ref = sink ? ++lastCall : 0
       sink?.({ type: 'call', id, msg, call: ref })
+      const abandon = (): void => {
+        if (pendingCalls.delete(full)) reject(signal!.reason)
+      }
       const full = {
         ...msg,
         reply: (res: unknown): void => {
           pendingCalls.delete(full)
+          signal?.removeEventListener('abort', abandon)
           sink?.({ type: 'reply', id, call: ref, value: res })
           resolve(res)
         },
       }
-      pendingCalls.set(full, reject)
+      // however the call ends, the listener goes: a long-lived signal must not pin it
+      pendingCalls.set(full, (err: unknown): void => {
+        signal?.removeEventListener('abort', abandon)
+        reject(err)
+      })
+      signal?.addEventListener('abort', abandon, { once: true })
       mailbox.push(full as In)
     })
 

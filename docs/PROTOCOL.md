@@ -110,6 +110,8 @@ lookup again after a backoff instead of leaving the ref stale.
   then reclaimed is the host registry's business: the reference implementation
   disposes it once no watcher remains *and* its definition declares an idle
   timeout, so a definition without one stays resident until the host evicts it.
+  The ref's unanswered calls are abandoned with the watch: still handled, but
+  their replies go nowhere and they no longer hold the process busy.
 - `done` and a process-level raise are terminal for the ref: nothing further
   arrives for it, and a new lookup starts a new watch. In the reference
   registry that watch is on a fresh process, because an ended one is forgotten.

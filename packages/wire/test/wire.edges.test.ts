@@ -260,6 +260,31 @@ describe('cast and call', () => {
     teardown()
   })
 
+  it('a cast member sent as a call is abandoned when the client lets the ref go, so it no longer holds the process', async () => {
+    const log: string[] = []
+    const watched: Proc<{ seen: number }, TallyMsg, void> = async function* (self, args) {
+      try {
+        yield* tally(self, args)
+      } finally {
+        log.push('disposed')
+      }
+    }
+    const link = memoryPair()
+    const reg = registry({ tally: define(watched, { evict: 20 }) })
+    const stop = expose(reg, link.host)
+    const client = rawClient(link.client)
+    client.send({ op: 'lookup', ref: 'r1', name: 'tally', v: 3 })
+    await until(() => client.received.length === 1)
+    client.send({ op: 'call', ref: 'r1', id: 1, msg: { type: 'bump' } }) // bump never replies
+    await link.settle()
+    client.send({ op: 'exit', ref: 'r1' })
+    await link.settle()
+    await new Promise((r) => setTimeout(r, 60))
+    expect(log).toEqual(['disposed'])
+    client.unsubscribe()
+    stop()
+  })
+
   it('declarations cover only the names they list, and an inherited key declares nothing', async () => {
     const { link, client, teardown } = tallyHost((reg) => ({ ...reg, calls: { other: ['bump'] } }))
     client.send({ op: 'lookup', ref: 'r1', name: 'tally', v: 3 })

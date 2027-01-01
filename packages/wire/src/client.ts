@@ -176,8 +176,13 @@ export function connect<S extends { [K in keyof S]: Definition<unknown, unknown,
       if (connected) out({ op: 'cast', ref, msg })
       else if (cap > 0) entry.queued = enqueue(entry.queued, msg, cap)
     }
-    face['call'] = (msg: Json): Promise<Json | undefined> =>
+    face['call'] = (msg: Json, opts?: { signal?: AbortSignal }): Promise<Json | undefined> =>
       new Promise((resolve, reject) => {
+        const signal = opts?.signal
+        if (signal?.aborted) {
+          reject(signal.reason)
+          return
+        }
         if (entry.dead) {
           reject(new WireError({ message: 'process ended' }))
           return
@@ -187,7 +192,15 @@ export function connect<S extends { [K in keyof S]: Definition<unknown, unknown,
           return
         }
         const id = ++callN
-        entry.calls.set(id, { resolve, reject })
+        // aborting forgets the id here; a reply that still arrives for it is dropped
+        const abandon = (): void => {
+          if (entry.calls.delete(id)) reject(signal!.reason)
+        }
+        signal?.addEventListener('abort', abandon, { once: true })
+        entry.calls.set(id, {
+          resolve: (v) => (signal?.removeEventListener('abort', abandon), resolve(v)),
+          reject: (e) => (signal?.removeEventListener('abort', abandon), reject(e)),
+        })
         out({ op: 'call', ref, id, msg })
       })
     const innerDispose = face[Symbol.dispose] as () => void

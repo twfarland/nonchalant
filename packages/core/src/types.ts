@@ -46,8 +46,18 @@ export type Process<T, In = never> = ProcessBase<T> &
     : {
         call<Req extends Request<Calls<In>>>(
           msg: Req & Record<Exclude<keyof Req, keyof MatchingRequest<In, Req>>, never>,
+          opts?: CallOpts,
         ): Promise<ReplyFor<In, Req>>
       })
+
+export interface CallOpts {
+  /**
+   * Abandons the answer: on abort the call rejects with the signal's reason
+   * and stops holding the process busy. The work is not withdrawn — the
+   * message is still handled, and its reply goes nowhere.
+   */
+  signal?: AbortSignal
+}
 
 export interface SpawnOpts<T> {
   /** First readable value; decides `Process<T>` vs `Process<T | undefined>`. */

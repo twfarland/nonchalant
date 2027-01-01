@@ -41,7 +41,7 @@ The runtime. No dependencies, no DOM.
 |---|---|---|
 | `p()` | `T` | The latest yield. Subscribes by path inside a tracked context; a plain snapshot elsewhere. |
 | `p.cast(msg)` | `(msg: Casts<In>) => void` | Fire-and-forget. Present only when `In` has `Cast` members. |
-| `p.call(msg)` | `(msg: Req) => Promise<Res>` | Request/response. Present only when `In` has `Call` members. Rejects on crash, finish, or dispose; a call rejected by a crash never runs in a restarted instance. |
+| `p.call(msg, opts?)` | `(msg: Req, opts?: CallOpts) => Promise<Res>` | Request/response. Present only when `In` has `Call` members. Rejects on crash, finish, or dispose; a call rejected by a crash never runs in a restarted instance. `CallOpts` is `{ signal?: AbortSignal }`: on abort the call rejects with the signal's reason and stops holding the process busy — the message is still handled, and its reply goes nowhere. Remote processes take it too. |
 | `p.pending` | `boolean` | Working toward its next yield. |
 | `p.stale` | `boolean` | The value survived a crash, a disposal, or a lost connection. |
 | `p.error` | `unknown` | The last failure, if any. |

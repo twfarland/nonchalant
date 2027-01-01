@@ -6,7 +6,7 @@
 
 export type {
   Cast, Call, Casts, Calls, Res,
-  Process, ProcessBase, Self, Proc,
+  Process, ProcessBase, Self, Proc, CallOpts,
   Definition, Schema, Registry, ProcessOf, ArgsOf,
   VNode, Slot, Sink,
 } from './types.ts'

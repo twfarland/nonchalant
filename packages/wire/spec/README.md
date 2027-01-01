@@ -153,6 +153,11 @@ These are part of the contract (docs/PROTOCOL.md states them in prose):
   silently; a call to one raises with its id; an exit for one does nothing.
   The reference client sends exit when a `done` ends a ref it holds, in case
   a re-lookup of that ref is already on its way.
+- **`exit` abandons the ref's unanswered calls.** The client has already
+  settled them, so the host stops waiting: a call still in a process's
+  mailbox is handled, but its reply goes nowhere and it no longer holds the
+  process busy (the reference host aborts the `signal` it passed to `call`).
+  A re-lookup on the ref, and a transport close, do the same.
 - **`done` is terminal** for the ref: no further messages arrive for it; a
   later lookup on the same ref starts a new watch (`session-done.json`). A
   process-level raise ends the watch the same way (`session-crash.json`).
