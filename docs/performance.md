@@ -1,21 +1,24 @@
 # Performance
 
-This page separates two claims that are easy to run together.
+Two different claims are easy to run together when talking about
+performance, and this page keeps them apart.
 
-**Update precision** is what the CI budgets assert: which bindings re-run
-after a change, and exactly which DOM writes, moves, and inserts it causes.
-Those counts come from the mechanism, not the machine, so they are asserted
-exactly and never vary between runs.
+**Update precision** is which bindings re-run after a change, and exactly
+which DOM writes, moves, and inserts it causes. Those counts come from the
+mechanism, not the machine, so they never vary between runs, and CI asserts
+them exactly.
 
 **Throughput and latency** are how long an update takes from message to
 settled DOM, and how much memory the result holds. They depend on the
-machine, the runtime, the DOM implementation, and the shape of your data.
-This page measures them with `pnpm bench`. Nothing here is a CI gate.
+machine, the runtime, the DOM implementation, and the shape of your data, so
+this page measures them with `pnpm bench` and reports what it finds. Nothing
+here is a CI gate.
 
-A precise update is not automatically a cheap one. Changing one row of
-10,000 is one DOM write (precision), but the work that finds that one write
-can still be proportional to the list's length (throughput). The rest of
-this page says where that work is, how large it is, and what to do about it.
+The distinction matters because a precise update is not automatically a
+cheap one. Changing one row of 10,000 is one DOM write, which is precision.
+The work that finds that one write can still be proportional to the list's
+length, which is throughput. The rest of this page shows where that work is,
+how large it is, and what to do about it.
 
 ## What CI asserts
 
@@ -27,13 +30,14 @@ this page says where that work is, how large it is, and what to do about it.
 | an idle registry process (a chat room) ≤ 8 KB of heap | `test/room-memory.test.ts` |
 | nothing retained after dispose | `packages/core/test/process.leaks.test.ts` |
 
-Only the first budget is a time, and it covers the diff alone. The others are
-counts. None of them times the whole path, which is what the rest of this
-page does.
+Only the first budget is a time, and it covers the diff alone. The others
+are counts. None of them times the whole path, so the rest of this page does
+that.
 
 ## The path one update takes
 
-A process yields a new state. From there:
+It helps to know the steps an update goes through, because each one has its
+own cost. A process yields a new state, and from there:
 
 1. **Construction.** Your code builds the next state immutably, before the
    yield. Replacing one element of an array copies the array (`with`, or a
@@ -67,10 +71,10 @@ A process yields a new state. From there:
 ## Measured
 
 `pnpm bench` runs `bench/run.ts` and prints these tables. The rows have the
-js-framework-benchmark shape (a keyed `<tr>` with a class binding on a
-selection process, an id cell, and a label cell); the views are in
+js-framework-benchmark shape: a keyed `<tr>` with a class binding on a
+selection process, an id cell, and a label cell. The views are in
 `bench/views.ts` and the state in `bench/state.ts`. The DOM is happy-dom
-under Node, not a browser.
+under Node, not a browser, which matters when reading the DOM-heavy rows.
 
 Measured on Node v22.12.0, an Intel Core i7-7820HQ laptop (2.9 GHz, 2017),
 Windows 10, happy-dom 20.11.6:
@@ -134,71 +138,82 @@ The columns:
   then runs the local path.
 - **ops** and **patch bytes**: the patch, and its encoded `yield` frame.
 
-These are one machine's numbers and they move between runs, by as much as 2×
-on the slowest rows on this laptop. Compare rows with each other, not with
-another machine's.
+These are one machine's numbers, and they move between runs, by as much as
+2× on the slowest rows on this laptop. They are most useful compared with each
+other, not with another machine's.
 
 ## Reading the numbers
 
 **Sparse edits.** Changing one row is one text write at every size, and the
 core's part is small: 43 µs at 10,000 rows (the no DOM column), of which
-reconcile is 33 µs, under 1% of the total. The time goes to step 4. The list
-binding re-runs over every row, at roughly 10 µs per row here: 8 ms at 1,000
-rows, 123 ms at 10,000. A swap costs the same, for the same reason. A CPU profile of the
-10,000-row edit puts most of it in the library's own code (the read-tracking
-proxies, rebuilding the vnodes, patching each row, matching keys) and about
-a tenth in happy-dom, so expect the same order of magnitude in a browser. The
-prefix and suffix scan the diff does is real, but at these sizes it is not
-where the time goes.
+reconcile is 33 µs, under 1% of the total.
+
+The time goes to step 4. The list binding re-runs over every row, at roughly
+10 µs per row here: 8 ms at 1,000 rows, 123 ms at 10,000. A swap costs the
+same, for the same reason. A CPU profile of the 10,000-row edit puts most of
+it in the library's own code (the read-tracking proxies, rebuilding the
+vnodes, patching each row, matching keys) and about a tenth in happy-dom, so
+expect the same order of magnitude in a browser. The diff's prefix and suffix
+scan is real, but at these sizes it isn't where the time goes.
 
 **Normalized state.** Keeping the rows as `order` plus `byId`, with each
-label in its own binding, means an edit to one row does not touch the list
-binding at all: it reads only `order`. At 10,000 rows the edit drops from
-123 ms to 6 ms. The remaining cost is still O(n), with a smaller constant:
+label in its own binding, means an edit to one row doesn't touch the list
+binding at all, because the list binding reads only `order`. At 10,000 rows
+the edit drops from 123 ms to 6 ms. The remaining cost is still O(n), with a
+smaller constant:
 reconcile walks the 10,000 keys of `byId` (833 µs, about 25 times the array
 scan's cost per element), and the patch is tested against each of the
 10,000 label bindings (step 3). The recipe is below.
 
-**Reorders.** A swap is four field-level ops (the diff is positional) and two
-DOM moves. A reverse of 10,000 is 20,000 ops (two per row, one per field).
+**Reorders.** A swap is four field-level ops (the diff is positional) and
+two DOM moves. A reverse of 10,000 is 20,000 ops, two per row, one per field.
 Locally, a profile puts most of its 759 ms in happy-dom moving 9,999 nodes,
 which a browser does much faster; the core's share is the 21 ms in the no DOM
-column. Over the wire, the same reverse takes 67 ms to encode, decode, and
-apply. It took 295 ms before `applyPatch` learned to copy each container once
-per patch instead of once per op; the O(n + k) in step 6.
+column.
 
-**Fresh snapshots.** When every value is new (a `JSON.parse` of a server
-response), reconcile compares everything. If the data is equal the patch is
-empty and nothing downstream runs, so the cost is the parse (3.3 ms) and the
-compare (2.3 ms) at 10,000 rows. If one row differs, the patch is still one
-op, but the list binding re-runs as in a sparse edit, on top of the compare.
+Over the wire, the same reverse takes 67 ms to encode, decode, and apply. It
+took 295 ms before `applyPatch` learned to copy each container once per patch
+instead of once per op, which is the O(n + k) in step 6.
+
+**Fresh snapshots.** When every value is new, as with a `JSON.parse` of a
+server response, reconcile has no shared identity to stop at and compares
+everything. If the data is equal, the patch is empty and nothing downstream
+runs, so the cost is the parse (3.3 ms) and the compare (2.3 ms) at 10,000
+rows. If one row differs, the patch is still one op, but the list binding
+re-runs as in a sparse edit, on top of the compare.
 
 **Appends.** One append costs about what a sparse edit costs, because the
 list binding re-runs. Streamed from empty, one row at a time, the total is
 quadratic: 500 rows take 1.3 s and 1,000 take 4.6 s.
 
 **Streaming text.** Appending a token to a string is cheap locally (18 µs,
-whatever the length): the text binding writes the new string. On the wire,
-though, a string is a value, so each patch carries the whole string, and the
-bytes sent grow with the square of the length: 5,000 five-character tokens
-send 63 MB. Keeping the tokens as an array (`chunks`) makes each patch a
-one-token splice (74 bytes) and the whole stream 364 kB. The price is local:
+whatever the length), because the text binding just writes the new string. On
+the wire, though, a string is a value, so each patch carries the whole
+string, and the bytes sent grow with the square of the length: 5,000
+five-character tokens send 63 MB.
+
+Keeping the tokens as an array (`chunks`) makes each patch a one-token splice
+(74 bytes) and the whole stream 364 kB. The price is paid locally instead:
 the paragraph's binding walks every chunk on each append, so an append costs
 0.8 ms at 2,000 chunks and 13 ms at 20,000.
 
 **Memory.** A row of plain data is 69 bytes. Mounted, most of a row's heap
-is DOM nodes, and happy-dom's are far larger than a browser's, so read the
-library's share instead: the mounted list minus the same rows built with
-plain DOM calls, about 4 KB per row (the row's bindings, its vnodes, and the
-sink's bookkeeping). An idle process is about 6 KB, which is what makes
-thousands of registry processes per server practical
-(`test/room-memory.test.ts` holds a chat room to 8 KB).
+is DOM nodes, and happy-dom's are far larger than a browser's, so the number
+worth reading is the library's share: the mounted list minus the same rows
+built with plain DOM calls. That is about 4 KB per row, for the row's
+bindings, its vnodes, and the sink's bookkeeping.
+
+An idle process is about 6 KB, which is what makes thousands of registry
+processes per server practical. `test/room-memory.test.ts` holds a chat room
+to 8 KB.
 
 ## What you can do
 
+Most of the costs above respond to a few habits.
+
 **Share what didn't change.** Build the next state with spreads that reuse
-every untouched object. Reconcile then stops at identity checks. A deep
-clone, or mutate-then-clone, turns every update into a fresh snapshot.
+every untouched object, and reconcile stops at identity checks. A deep clone,
+or mutate-then-clone, turns every update into a fresh snapshot.
 
 **Normalize big lists that change in place.** When a list is large and its
 rows change more often than its order, keep the order and the rows apart and
@@ -240,13 +255,13 @@ function Rows(t: Process<Table, TableMsg>): VNode {
 ```
 
 Adding, removing, and reordering rows still re-runs the list binding, which
-is what should happen. The measured difference is in the table: the
-normalized edit is about 20 times faster at 10,000 rows.
+is what should happen. The measured difference is in the table: at 10,000
+rows the normalized edit is about 20 times faster.
 
-**Send patches, not snapshots.** A remote process already does: the host
-diffs, and the client applies the patch to its previous snapshot, so
+**Send patches, not snapshots.** A remote process already does this: the
+host diffs, and the client applies the patch to its previous snapshot, so
 everything outside the patch keeps its identity on the client. When you
-receive whole snapshots from elsewhere (a polling fetch), the patch you
+receive whole snapshots from elsewhere, such as a polling fetch, the patch you
 yield is still precise, but each one costs a compare proportional to the
 data.
 
@@ -256,12 +271,12 @@ shape. Across the wire, a string resends itself with every token; yielding
 one token per patch, but each append then costs the view a walk over every
 chunk. The table has both sides of that trade.
 
-**Keep frame-rate state small.** A game loop or a drag yields often; keep
+**Keep frame-rate state small.** A game loop or a drag yields often, so keep
 what it yields to what changes per frame, and read the rest from other
 processes. Mario's budget (one view yield, two writes a frame) is that
 pattern.
 
-A bigger lever is left in the code on purpose. An inverted path index would
+One bigger lever is deliberately left unpulled. An inverted path index would
 make waking readers O(affected) instead of O(readers)
-(`docs/internals/tracking.md`). It isn't needed for the CI budgets;
-measure with `pnpm bench` before reaching for it.
+(`docs/internals/tracking.md`). The CI budgets don't need it, so it waits
+until `pnpm bench` shows a case that does.

@@ -14,8 +14,8 @@ const REPO = 'https://github.com/twfarland/nonchalant'
 
 /** The documents in reading order: file under docs/, short label, one-line summary. */
 export const docOrder: readonly (readonly [file: string, label: string, blurb: string])[] = [
-  ['tutorial.md', 'Tutorial', 'Thinking in processes: build a cart locally, then move it to a server.'],
-  ['concepts.md', 'Concepts', 'Each concept, its exact behavior, and the tests that enforce it.'],
+  ['tutorial.md', 'Tutorial', 'Build a small cart one idea at a time, then move it to a server without touching the view.'],
+  ['concepts.md', 'Concepts', 'How each part behaves, precisely, with the tests that hold it in place.'],
   ['api.md', 'API', 'Every export of every package, with its signature.'],
   ['recipes.md', 'Recipes', 'Typeahead, forms, a query cache, routing, undo and redo, drag, durable processes.'],
   ['migration.md', 'Migration', 'How ideas from React, Solid, and LiveView map over, and what you give up.'],

@@ -1,15 +1,19 @@
 # Thinking in processes
 
-This tutorial builds a working cart and then connects the same view to either a
-local or server-backed registry. The code is runnable and is drawn largely from
-the `examples/` directory.
+This tutorial builds a small shopping cart, one idea at a time. It starts as a
+few lines of state, gains a view, learns to answer questions, and finally moves
+to a server without the view noticing. Every snippet runs, and most of them
+come straight from the `examples/` directory.
 
 ## 1. State is a process
 
-In Nonchalant, a **process** owns a piece of state. Processes are async
-generators: local variables hold state, the mailbox supplies input, and each
-`yield` publishes a snapshot. `spawn` runs the generator and returns the handle
-used to read it, cast and call, and dispose it.
+Most UI libraries split state across several pieces: a store to hold it,
+reducers to change it, selectors to read it, and some way to subscribe. In
+Nonchalant all of that is one thing, a **process**.
+
+A process is an async generator. Its local variables are the state, its
+mailbox is the input, and each `yield` publishes a new snapshot. `spawn` runs
+it and hands back a handle you can read, send messages to, and dispose.
 
 ```ts
 import { spawn } from '@nonchalant/core'
@@ -32,14 +36,18 @@ p.cast({ type: 'add', n: 5 })
 // a moment later: p() === 5
 ```
 
-No store setup or reducer registration is required. The generator preserves
-its local variables while suspended between messages, and `yield` publishes
-the result. The `initial` option determines whether reads can be `undefined`,
-while the message union determines what `cast` accepts.
+There is nothing to register and no store to configure. The generator keeps
+its variables alive while it waits for the next message, so state is just a
+`let`, and publishing it is just a `yield`.
+
+The types do the bookkeeping. The message union decides what `cast` will
+accept, and the `initial` option decides whether a read can be `undefined`
+before the first yield.
 
 ## 2. Reading doesn't subscribe
 
-Outside a tracked context, `p()` returns a snapshot without subscribing:
+Calling `p()` gives you the current value, and that is all it does. Outside a
+tracked context it takes a snapshot and remembers nothing:
 
 <!-- ts-prelude
 import type { Cast, Process } from '@nonchalant/core'
@@ -50,12 +58,15 @@ declare function celebrate(): void
 if (p() > 10) celebrate()   // reads the value now, remembers nothing
 ```
 
-Subscriptions are created only where you ask for them. `derive` computes a
-value from other processes and recomputes when what it read changes. `effect`
-runs a side effect now and again whenever what it read changes, and returns a
-function that stops it. Iterating a process with `for await` is an explicit
-subscription too. Reads anywhere else do not create dependencies, so a process
-can inspect other processes without subscribing to them.
+This matters more than it first appears. A subscription that happens by
+accident is a common source of wasted work and hard-to-trace updates. Here,
+subscriptions exist only where you ask for them, so a process can look at
+another process's state without becoming tied to it.
+
+There are three ways to ask. `derive` computes a value from other processes
+and recomputes when what it read changes. `effect` runs a side effect now, and
+again whenever what it read changes; it returns a function that stops it. And
+iterating a process with `for await` is a subscription you can see in the code.
 
 <!-- ts-prelude
 import type { Cast, Process } from '@nonchalant/core'
@@ -72,7 +83,8 @@ stop()
 
 ## 3. Use immutable updates
 
-Yield new objects while reusing values that have not changed:
+When state changes, yield a new object and reuse everything that didn't
+change. In practice that means reassigning the `let` with a spread:
 
 ```ts
 import type { Cast, Proc } from '@nonchalant/core'
@@ -95,28 +107,35 @@ const cartProc: Proc<Cart, CartMsg, void> = async function* (self) {
 }
 ```
 
-Each yield is compared with the previous snapshot. When unchanged branches keep
-the same object identity, the comparison can skip them. The resulting patch
-drives updates, so renaming one item does not notify a binding that only read
+Each yield is compared with the one before it, and the result is a patch: a
+short list of the paths that changed. Branches that kept their identity are
+skipped without being looked at. The patch then decides who hears about the
+change, so renaming one item does not disturb a binding that only reads
 `cart().total`.
 
-The one thing to avoid: mutating your state and yielding a deep clone. It
-works, but then nothing is shared and the diff has to look at everything.
+The one habit to avoid is mutating state in place and then yielding a deep
+clone. It works, but nothing is shared any more, so the comparison has to walk
+everything.
 
 ## 4. Why structural sharing matters
 
-In the repository benchmark, changing one field in 10,000 items takes about
-50 µs to diff. Unchanged objects keep the same references, allowing the diff to
-skip them in constant time. Tracked reads separate a dependency on `total` from
-one on `items`, and patches notify only readers of affected paths. The test suite
-checks notification counts, while the Mario demo is limited to one view yield
-and at most two DOM writes in its busiest frame.
+Sharing is what makes updates cost what changed rather than what exists. In
+the repository's benchmark, changing one field among 10,000 items takes about
+50 µs to diff, because every untouched object is recognised by reference and
+skipped at once.
+
+Reads are just as precise. A binding that read `total` and one that read
+`items` are recorded separately, and a patch wakes only the readers of the
+paths it touched. None of this is left to hope: the test suite checks exact
+notification counts, and the Mario demo is held to one view yield and at most
+two DOM writes in its busiest frame.
 
 ## 5. Views run once
 
-A view is a function that returns a tree. Add a **binding**, either a thunk or a
-process, wherever the tree needs live data. The surrounding tree is created
-once:
+A view is a function that returns a tree. Wherever the tree needs live data,
+you place a **binding**: a thunk, or a process. The function runs once to build
+the tree, and from then on each binding keeps its own small piece of the DOM
+up to date:
 
 <!-- ts-prelude
 import type { Cast, Proc } from '@nonchalant/core'
@@ -150,16 +169,22 @@ const cart = spawn(cartProc, undefined, { initial: { items: [], total: 0 } })
 mount(document.getElementById('app')!, CartView(cart))
 ```
 
-The function runs once. Later changes pass through bindings to the DOM nodes
-they affect. A widget can close over its own process, as `examples/counter`
-does with `cell(0)`, a small wrapper around `spawn`. Cells created inside a view
-process belong to it and are disposed when it ends.
+Because the view function never runs again, there is nothing to re-render
+and no rules about what it may do. A change travels straight through the
+binding that read it to the node that shows it.
+
+Small widgets can own their state by closing over a process of their own, as
+`examples/counter` does with `cell(0)`, a short form of `spawn`. Cells created
+inside a view process belong to it, and are disposed when it ends.
 
 ## 6. When you need an answer, call
 
-`cast` does not wait for a response. When a caller needs the result, such as a
-form checking whether its submission succeeded, use a `Call` with `call`.
-TypeScript prevents a `Call` from being cast and a `Cast` from being called.
+A `cast` is one-way: the sender moves on without waiting. Sometimes the caller
+needs to know what happened, as when a form wants the result of its own
+submission. For that, declare the message as a `Call` and send it with `call`.
+
+TypeScript keeps the two apart. A `Call` cannot be cast, a `Cast` cannot be
+called, and the reply comes back typed.
 
 <!-- ts-prelude
 import type { Call, Cast, Process } from '@nonchalant/core'
@@ -189,14 +214,18 @@ switch (msg.type) {
 const res = await cart.call({ type: 'checkout' })   // the reply, typed
 ```
 
-If a process crashes, pending calls reject and readers retain the last value
-with `stale: true`. With `restart: 'on-crash'`, it restarts from its original
-arguments and replays queued messages. See `examples/form`, and
-[Error handling](errors.md) for every way a call can reject.
+Failure is handled for you, too. If a process crashes, its pending calls
+reject instead of hanging, and readers keep the last good value marked
+`stale: true`. With `restart: 'on-crash'` it starts again from its original
+arguments and replays the casts that were waiting. `examples/form` shows this
+in a real form, and [Error handling](errors.md) covers every way a call can
+reject.
 
 ## 7. Share by name
 
-`lookup` returns the process for a name and arguments, starting it when needed:
+So far the cart has been passed around by hand. When several parts of an app
+need the same state, give it a name in a registry instead. `lookup` returns the
+process for a name and arguments, starting it the first time it is asked for:
 
 <!-- ts-prelude
 import type { Proc } from '@nonchalant/core'
@@ -216,18 +245,22 @@ const cart = shop.lookup('cart')
 const user = shop.lookup('user', { userId })
 ```
 
-This provides shared dependencies without prop drilling and caches process
-instances by name and arguments. The registry counts watchers, evicts idle
-entries, and starts a fresh process on the next lookup. When the arguments come
-from user input, `registry(defs, { maxEntries: 1_000 })` caps how many entries
-it keeps: past the cap, the least recently used unwatched ones are disposed.
-These lifecycle rules are covered by
-`packages/core/test/registry.test.ts`.
+This one mechanism does the work of several. It is dependency injection, since
+any component can look up what it needs without prop drilling. It is a cache,
+since each name and set of arguments maps to one instance. And it tidies up
+after itself: it counts watchers, disposes an entry defined with `evict` once
+it has sat idle that long, and starts a fresh process on the next lookup.
+
+When the arguments come from user input, cap the cache with
+`registry(defs, { maxEntries: 1_000 })`. Past the cap, the least recently
+looked-up entries that nobody is watching are disposed. These lifecycle rules
+are covered by `packages/core/test/registry.test.ts`.
 
 ## 8. Use a remote registry
 
-`connect(transport)` returns the same lookup interface, backed by a server.
-The shared-cart example makes the boundary visible:
+The registry has a third job, and it is where the design pays off.
+`connect(transport)` returns the same lookup interface, backed by a server. The
+shared-cart example switches between the two with one line:
 
 <!-- ts-prelude
 import { define, registry } from '@nonchalant/core'
@@ -239,15 +272,16 @@ const shop = registry({ cart: define(cartProc) })                    // in this 
 // const shop = connect<Shop>(webSocketTransport('ws://…:4321/'))    // on the server
 ```
 
-The cart and view code do not change because they depend on the registry
-interface rather than a concrete location.
-Updates cross the wire as small patches (the same format used locally), remote
-reads stay fine-grained, losing the connection leaves readers on the last
-value with `stale: true`. After reconnecting, the client retrieves the state
-again and compares it with the retained value. Bindings for unchanged data are
-not notified.
+Neither the cart nor the view changes, because both depend on the registry's
+interface rather than on where the process runs.
 
-The server setup is small (`examples/shared-cart/server.ts`):
+The precision survives the trip. Updates cross the wire as the same small
+patches used locally, so remote reads are just as fine-grained. If the
+connection drops, readers keep the last value with `stale: true`. On
+reconnecting, the client fetches the state again and compares it with what it
+kept, so bindings whose data didn't change are never woken.
+
+The server is a few lines (`examples/shared-cart/server.ts`):
 
 <!-- ts-prelude
 import type { IncomingMessage } from 'node:http'
@@ -266,18 +300,24 @@ const host = await serve({ cart: define(cartProc) }, {
 })
 ```
 
-The open default is convenient for the local example, not a production
-security policy. Origin checks protect browser handshakes; authorization
-decides who may connect; the `scope` option decides which processes each
-connection's lookups may reach. The gateway `scope` returns can also `admit`
-or refuse each message a client sends, and name a `principal` so one client's
-call ids cannot collide with another's; lookups are rate-limited per
-connection. Alternatively, processes can enforce record and operation access
-themselves. See [Hosting safely](hosting.md).
+The open default suits the local example, and it is not a security policy.
+A deployment decides access in layers:
+
+- origin checks protect browser handshakes;
+- `authorize` decides who may connect;
+- the `scope` option decides which processes each connection's lookups can
+  reach. The gateway it returns can also `admit` or refuse each message a
+  client sends, and name a `principal` so one client's call ids cannot collide
+  with another's;
+- lookups are rate-limited per connection.
+
+Processes can also check record and operation access themselves.
+[Hosting safely](hosting.md) walks through each deployment shape.
 
 ## Where to next
 
-- [Concepts](concepts.md): reference material with links to tests. Its
+- [Concepts](concepts.md): the exact behaviour of each idea, with links to the
+  tests that enforce it. Its
   [Layers](concepts.md#layers-the-primitive-and-its-sugar) section covers the
   optional sugar (`cell`, `reducer`) and when to write the generator instead.
 - [API reference](api.md): every export, with its signature.
