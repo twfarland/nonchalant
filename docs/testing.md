@@ -9,8 +9,17 @@ to the full runtime, with examples from the repository.
 Keep independent calculations in pure functions. Physics steps, filters, and
 formatters can then use direct input/output tests.
 
-```ts nocheck
-expect(step(1, { x: 1, y: 0 }, initialMario)).toEqual({ ... })
+<!-- ts-prelude
+import { expect } from 'vitest'
+type MarioState = { x: number; y: number; vx: number; vy: number; dir: 'LEFT' | 'RIGHT' }
+type Todo = { id: number; title: string; done: boolean }
+declare const step: (delta: number, arrows: { x: number; y: number }, m: MarioState) => MarioState
+declare const initialMario: MarioState
+declare const visible: (s: { todos: Todo[]; filter: 'all' | 'active' | 'completed' }) => Todo[]
+declare const todos: Todo[]
+-->
+```ts
+expect(step(1, { x: 1, y: 0 }, initialMario)).toEqual({ x: 2, y: 0, vx: 2, vy: 0, dir: 'RIGHT' })
 expect(visible({ todos, filter: 'active' })).toHaveLength(1)
 ```
 

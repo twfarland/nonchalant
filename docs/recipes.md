@@ -5,7 +5,11 @@ runnable version in `examples/`.
 
 ## Widget state with `cell`
 
-```ts nocheck
+<!-- ts-prelude
+import { spawn } from '@nonchalant/core'
+import type { Process } from '@nonchalant/core'
+-->
+```ts
 function cell<T>(initial: T): Process<T, T> {
   return spawn<T, T, void>(async function* (self) {
     for await (const next of self) yield next
@@ -23,7 +27,18 @@ one new state per message, `reducer` from `@nonchalant/core` writes it
 as a function. It is optional sugar and compiles to the same `Proc` as the
 loop:
 
-```ts nocheck
+<!-- ts-prelude
+import { reducer } from '@nonchalant/core'
+import type { Call, Cast } from '@nonchalant/core'
+type Item = { name: string; price: number }
+type CartState = { items: Item[]; total: number }
+type CartMsg =
+  | Cast<{ type: 'add'; item: Item }>
+  | Cast<{ type: 'remove'; name: string }>
+  | Call<{ type: 'checkout' }, { ok: true; charged: number }>
+declare const priced: (items: Item[]) => CartState
+-->
+```ts
 export function cartStep(s: CartState, msg: CartMsg): CartState {
   switch (msg.type) {
     case 'add':
@@ -53,14 +68,23 @@ in flight the loop isn't listening, and when it comes back it picks up the
 most recent query, ignoring everything in between. `self.signal` cancels the
 in-flight request if the process is disposed.
 
-```ts nocheck
-for await (const { q } of self.latest()) {
-  yield { q, results, pending: true }
-  try {
-    results = await api.search(q, { signal: self.signal })
-    yield { q, results, pending: false }
-  } catch { /* aborted or failed; keep going */ }
-}
+<!-- ts-prelude
+import { spawn } from '@nonchalant/core'
+import type { Self } from '@nonchalant/core'
+type Result = { id: string; title: string }
+declare const api: { search(q: string, opts: { signal: AbortSignal }): Promise<Result[]> }
+-->
+```ts
+const typeahead = spawn(async function* (self: Self<{ q: string }>) {
+  let results: Result[] = []
+  for await (const { q } of self.latest()) {
+    yield { q, results, pending: true }
+    try {
+      results = await api.search(q, { signal: self.signal })
+      yield { q, results, pending: false }
+    } catch { /* aborted or failed; keep going */ }
+  }
+}, undefined)
 ```
 
 This prevents a backlog, but it does not cancel the request already in flight.
@@ -77,7 +101,12 @@ result instead of watching status fields go by. `examples/form`.
 
 ## A small query cache
 
-```ts nocheck
+<!-- ts-prelude
+import { define, registry } from '@nonchalant/core'
+type User = { id: number; name: string }
+declare const fetchUser: (id: number) => Promise<User>
+-->
+```ts
 const users = registry({
   user: define(async function* (self, { id }: { id: number }) {
     yield await fetchUser(id)
@@ -122,7 +151,13 @@ a variant that groups a whole slider drag into one undo step is in
 Start a process on pointerdown, yield offsets while the pointer moves, and
 dispose it on pointerup. Disposal also removes the gesture's subscriptions.
 
-```ts nocheck
+<!-- ts-prelude
+import { effect, spawn } from '@nonchalant/core'
+import type { Self } from '@nonchalant/core'
+declare const el: HTMLElement
+declare const applyOffset: (o: { dx: number; dy: number }) => void
+-->
+```ts
 el.addEventListener('pointerdown', (down: PointerEvent) => {
   const gesture = spawn(async function* (self: Self<PointerEvent>) {
     for await (const move of self)
@@ -276,7 +311,11 @@ map to the existing primitives:
 Most of these mappings are short enough to keep near the code that uses them.
 Two patterns that carry more lifecycle logic are shown below:
 
-```ts nocheck
+<!-- ts-prelude
+import { channel, spawn } from '@nonchalant/core'
+import type { Process } from '@nonchalant/core'
+-->
+```ts
 // merge: pump several processes into one mailbox
 function merge<T>(...sources: Process<T>[]): Process<T | undefined, T> {
   return spawn<T, T, void>(async function* (self) {
@@ -334,7 +373,19 @@ Process state lives in generator locals, so durability is a contract you
 write, not a feature you enable: load before the first yield, checkpoint at
 transition boundaries, let eviction deactivate.
 
-```ts nocheck
+<!-- ts-prelude
+import { define, registry } from '@nonchalant/core'
+import type { Cast, Self } from '@nonchalant/core'
+type Account = { balance: number }
+type AccountMsg = Cast<{ type: 'deposit'; amount: number }>
+declare const initialAccount: Account
+declare const step: (s: Account, msg: AccountMsg) => Account
+declare const store: {
+  load(id: string): Promise<Account | undefined>
+  save(id: string, s: Account): Promise<void>
+}
+-->
+```ts
 const accounts = registry({
   account: define(async function* (self: Self<AccountMsg>, { id }: { id: string }) {
     let s = (await store.load(id)) ?? initialAccount   // hydrate on activation
@@ -579,7 +630,12 @@ A pending remote call already rejects on crash, completion, disconnect, and
 dispose. A host handler that never replies can still leave it pending. A
 deadline is a race, not a protocol feature:
 
-```ts nocheck
+<!-- ts-prelude
+import type { Call, Process } from '@nonchalant/core'
+type Receipt = { ok: true; charged: number }
+declare const cart: Process<unknown, Call<{ type: 'checkout' }, Receipt>>
+-->
+```ts
 function withDeadline<T>(promise: Promise<T>, ms: number): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined
   return Promise.race([
@@ -600,7 +656,12 @@ each remote handle retains its last value, sets `stale`, and records the error.
 A successful re-lookup clears both fields. Because `stale` and `error` are
 reactive, a connection indicator can be one derive:
 
-```ts nocheck
+<!-- ts-prelude
+import { derive } from '@nonchalant/core'
+import type { Process } from '@nonchalant/core'
+declare const cart: Process<unknown>
+-->
+```ts
 const status = derive(() => (cart.stale ? 'reconnecting…' : 'live'))
 ```
 

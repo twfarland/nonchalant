@@ -133,19 +133,24 @@ anything else is stringified; `aria-*` renders booleans as `"true"`/`"false"`.
 children exist, so a `<select value>` can match an option declared inside it.
 Text and attribute values are never parsed as HTML.
 
-**URL and handler policy.** Two attribute-level injection routes are closed in
-the sink:
+**URL and handler policy.** The attribute-level injection routes are closed in
+the sink, with names compared in any case (`HREF`, `ONCLICK`), since HTML
+lowercases them:
 
 - A `javascript:` URL in `href`, `src`, `action`, `formaction`, or
   `xlink:href` is removed instead of set. The scheme is tested after stripping
   U+0000–U+0020 (the characters browsers ignore there), so `' java	script:'`
   is caught too. Other schemes, `data:` included, pass: treat user-supplied
-  URLs as untrusted and allow-list them yourself.
+  URLs as untrusted and allow-list them yourself. On an SVG `<animate>` or
+  `<set>`, a `javascript:` URL in `to`, `from`, `by`, or any `values` entry is
+  removed the same way, since the animation could write it into `href`.
+- `srcdoc` is refused with a warning: the browser parses it as markup.
 - An `on*` attribute takes only a function. Any other value (a string of
   script, say) sets no attribute and no listener, and warns once in the
   console.
 
-Both are enforced by the "attribute-level injection" tests in
+These are enforced by the "attribute-level injection", "attribute names in any
+case", and "markup and script routes beyond URLs" tests in
 `packages/dom/test/render.test.ts`. Console warnings, once per distinct
 message, also flag camelCase listeners (`onClick` listens for an event named
 `Click`, which never fires) and object attribute values.
@@ -193,12 +198,12 @@ The protocol, its codec, transports, and both ends of a connection. Isomorphic.
 | `MemoryLink` | `{ client, host, disconnect(), reconnect(), settle(), inFlight(to), deliver(to) }`; `inFlight` and `deliver` are for manual mode |
 | `MemoryPairOpts` | `{ manual?: boolean; disconnected?: boolean }`: hold messages until delivered by hand; start partitioned until the first `reconnect()` |
 | `LinkEnd` | `'client' \| 'host'` |
-| `ConnectOpts` | `{ castQueue?: number }`: casts kept per ref while disconnected (default 64; 0 keeps none) |
+| `ConnectOpts` | `{ castQueue?: number; lookupRetry?: number }`: casts kept per ref while disconnected (default 64; 0 keeps none); the base delay before a lookup the host refused as retryable (`retry: true`, a rate limit) is sent again, doubling per refusal in a row up to 8×, jittered (default 1000 ms) |
 | `MessageEndpoint` | `{ postMessage(data), addEventListener('message', fn), start?() }` |
 | `WebSocketTransportOpts` | `{ retryDelay?: number }` |
 | `Connection<S>` | `Registry<S> & { close(): void }` |
-| `Exposable` | The gateway `expose` serves: `lookup(name: string, ...args: unknown[]): unknown`, plus two optional members below. A registry is one. |
-| `ExposeOpts` | `{ maxWatches?: number; lookupRate?: { max: number; perMs: number; burst?: number } }`, below. |
+| `Exposable` | The gateway `expose` serves: `lookup(name: string, ...args: unknown[]): unknown`, plus the optional members below. A registry is one. |
+| `ExposeOpts` | `{ maxWatches?: number; lookupRate?: Rate; maxCalls?: number; messageRate?: Rate }`, below; a `Rate` is `{ max: number; perMs: number; burst?: number }`. |
 | `ClientMsg` / `HostMsg` | The eight protocol ops: `lookup cast call exit` / `yield reply done raise`. |
 
 `Exposable` members:
@@ -206,7 +211,8 @@ The protocol, its codec, transports, and both ends of a connection. Isomorphic.
 | member | type | meaning |
 |---|---|---|
 | `lookup` | `(name: string, ...args: unknown[]) => unknown` | Resolves a client lookup. Throwing answers the lookup with a raise. |
-| `admit?` | `(name: string, msg: { type: string } & { [key: string]: Json }) => Json \| undefined` | Screens each client message for the process looked up under `name`. Return it, or a replacement (say, with the sender stamped from the session), to deliver it; return `undefined` or throw to refuse it. A refused call rejects; a refused cast is dropped. Runs after the host's own check that the message is an object with a string `type`, which applies with or without `admit`. |
+| `admit?` | `(name: string, msg: { type: string } & { [key: string]: Json }, how: { op: 'cast' \| 'call' }) => Json \| undefined` | Screens each client message for the process looked up under `name`. Return it, or a replacement (say, with the sender stamped from the session), to deliver it; return `undefined` or throw to refuse it. A refused call rejects; a refused cast is dropped. Runs after the host's own check that the message is an object with a string `type`, which applies with or without `admit`. `how.op` says whether it arrived as a cast or a call. |
+| `calls?` | `{ [name: string]: readonly string[] }` | The message types that are calls, per exposed name. For a listed name a cast of a call type is dropped and a call of any other type raises `message refused: not a call`, so a client cannot hand a body a call member with no `reply`, nor pin a call no case answers. An unlisted name is unchecked: list every exposed name whose process takes calls. |
 | `principal?` | `string` | Who the session acts for. A string `callId` in a call's message is rewritten into this principal's namespace before delivery, so one client cannot collide with, or read, another's recorded answers by reusing an id. Omit to deliver ids untouched. |
 
 `ExposeOpts`:
@@ -214,7 +220,9 @@ The protocol, its codec, transports, and both ends of a connection. Isomorphic.
 | option | default | meaning |
 |---|---|---|
 | `maxWatches` | no cap | Refs one session may watch at once. A lookup past it raises; a re-lookup on an existing ref is always allowed. |
-| `lookupRate` | no cap | `{ max, perMs, burst? }`: a token bucket for one session's lookups. `max` tokens refill evenly over each `perMs`, up to `burst` (default `max`) held at once; the bucket starts full. A lookup with no token left raises. `@nonchalant/host` sets 100 per 10 s with a burst of 500. |
+| `lookupRate` | no cap | `{ max, perMs, burst? }`: a token bucket for one session's lookups. `max` tokens refill evenly over each `perMs`, up to `burst` (default `max`) held at once; the bucket starts full. A lookup with no token left raises with `retry: true`, which the client retries after a backoff. `@nonchalant/host` sets 100 per 10 s with a burst of `max(1000, maxWatchesPerConnection)`, so a reconnect's re-lookups fit. |
+| `maxCalls` | no cap | Calls one session may have delivered and unanswered at once. A call past it raises with its id before reaching the process. |
+| `messageRate` | no cap | A `Rate` over one session's casts and calls together. With no token left a cast is dropped and a call raises with its id. |
 
 ## @nonchalant/durable
 
@@ -319,8 +327,10 @@ The Node WebSocket host. [Hosting safely](hosting.md) is the guide.
 | `scope` | the shared registry | `(request, reg) => Exposable \| Promise<Exposable>`: builds the gateway each connection's lookups and messages go through, once per connection, after `authorize`. Throwing rejects the upgrade (500). |
 | `maxPayloadBytes` | 1 MiB | Larger client messages close the connection (code 1009). |
 | `maxWatchesPerConnection` | 1000 (`Infinity` for no cap) | Lookups past it raise to that client. |
-| `lookupRate` | `{ max: 100, perMs: 10_000, burst: 500 }` | Token bucket for one client's lookups (its scope's `principal`, else its remote address), kept across its reconnects; one with no token left raises to that client. |
+| `lookupRate` | `{ max: 100, perMs: 10_000, burst: max(1000, maxWatchesPerConnection) }` | Token bucket for one client's lookups (its scope's `principal`, else its remote address), kept across its reconnects; one with no token left raises to that client. |
 | `totalLookupRate` | `{ max: 1_000, perMs: 1_000, burst: 10_000 }` | The same bucket shared by every connection; one past it raises `host lookup rate exceeded`. |
+| `maxCallsPerConnection` | 256 (`Infinity` for no cap) | Unanswered calls one connection may hold; one past it raises to that client. |
+| `messageRate` | `{ max: 200, perMs: 1_000, burst: 1_000 }` | Token bucket for one connection's casts and calls; past it a cast is dropped and a call raises. |
 | `maxEntries` | 10 000 | Registry cap: past it the least recently looked-up unwatched entries are disposed. `Infinity` for no cap. |
 | `heartbeatMs` | 30 000 (0 disables) | Pings each socket; a missed pong terminates it and releases its watches. |
 | `maxBufferedBytes` | 8 MiB | Outbound bytes one socket may have queued before the host terminates it. |

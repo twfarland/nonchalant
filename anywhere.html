@@ -138,6 +138,7 @@ const host = await serve({ room: define(room, { evict: 3_600_000 }) }, {
         return reg.lookup('room', roomArgs(args))         // arguments checked before any room starts
       },
       admit: (_name, msg) =&gt; admitPost(msg, from),       // every post rebuilt with its real sender
+      calls: { room: [] },                                // a room answers no calls
     }
   },
   maxWatchesPerConnection: 64,
@@ -164,7 +165,7 @@ const lobby = conn.lookup('room', { name: 'lobby' })     // get-or-spawn, on the
   H -- "patch" --> T2</pre></div>
   </details>
 
-  <p>The <code>scope</code> function runs once per connection and decides what that connection can reach. Here it fixes the sender's nickname when the socket opens, checks the room name before any room starts, and uses <code>admit</code> to rebuild each incoming post with that nickname. A client can't post as someone else, and a malformed message can't crash a room.</p>
+  <p>The <code>scope</code> function runs once per connection and decides what that connection can reach. Here it fixes the sender's nickname when the socket opens, checks the room name before any room starts, and uses <code>admit</code> to rebuild each incoming post with that nickname. <code>calls</code> says which message types are calls (a room has none), so a cast can't arrive dressed as a call. A client can't post as someone else, and a malformed message can't crash a room.</p>
 
   <div class="note"><b>Try it locally.</b> The hosted site can't run a server, so run <code>pnpm chat-server</code>, then <code>pnpm dev</code>, and open <code>/examples/chat/</code> in several tabs. <code>pnpm cart-server</code> does the same for the shared cart, which switches between local and hosted with one commented line.</div>
 </section>
@@ -191,6 +192,8 @@ const lobby = conn.lookup('room', { name: 'lobby' })     // get-or-spawn, on the
       <tr><td><code>allowedOrigins</code>, <code>authorize</code></td><td>Other websites opening a socket with a visitor's cookies, and connections without a valid credential.</td></tr>
       <tr><td><code>scope</code></td><td>A client reaching processes or data that aren't theirs. It decides, per connection, what can be looked up, and can supply the arguments itself.</td></tr>
       <tr><td><code>admit</code></td><td>Malformed or forged messages. It screens every cast and call before delivery, and can rebuild them.</td></tr>
+      <tr><td><code>calls</code></td><td>A call type sent as a cast, which leaves the body no one to reply to, or a cast type sent as a call, which no case ever answers.</td></tr>
+      <tr><td><code>maxCallsPerConnection</code>, <code>messageRate</code></td><td>One client piling up unanswered calls, or flooding a process everyone shares with casts.</td></tr>
       <tr><td><code>lookupRate</code>, <code>totalLookupRate</code>, <code>maxWatchesPerConnection</code>, <code>maxEntries</code></td><td>One client, or many together, filling server memory by looking up endless different arguments.</td></tr>
       <tr><td><code>maxBufferedBytes</code>, <code>heartbeatMs</code>, <code>maxPayloadBytes</code></td><td>Clients that stop reading, connections that silently died, and oversized messages.</td></tr>
     </tbody>
