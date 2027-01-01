@@ -72,16 +72,59 @@
 
   <p>Nonchalant starts from the actor model that Erlang has used to run telephone switches and messaging backends for decades, and expresses it with something JavaScript already has. An async generator keeps state in local variables, takes input in order with <code>for await</code>, publishes with <code>yield</code>, and cleans up in <code>finally</code>. Nonchalant runs it as a <strong>process</strong> with a mailbox and an address, and supplies the rest: journaling for crash recovery, transport across threads and networks, and precise updates to whoever is watching, whether that is another service or a page.</p>
 
-  <p>So the path above stops being a series of rewrites. The order process stays the same, and only the line that says how and where it runs changes:</p>
+  <p>Here is the order from the story above, written once as a process. Ordinary state, a <code>switch</code> over its messages, and one side effect:</p>
 
 <pre><code data-ts>
-const orders = registry({ order: define(orderProc) })                  // in memory, addressed by id
-const orders = registry({ order: define(durable(orderProc, opts)) })   // journaled: survives a crash
-await serve({ order: define(durable(orderProc, opts)) }, { port: 4321 }) // served over WebSockets
-const orders = connect&lt;Orders&gt;(webSocketTransport('wss://…'))          // reached from a tab or another service
+type Order = { status: 'open' | 'paid'; total: number }
+type OrderMsg =
+  | Cast&lt;{ type: 'add'; price: number }&gt;
+  | Call&lt;{ type: 'checkout'; callId: string }, Order&gt;
+
+const order: DurableProc&lt;Order, OrderMsg, { id: string }&gt; = async function* (self, _args, d) {
+  let s: Order = d.restored ?? { status: 'open', total: 0 }     // after a crash, the last saved state
+  yield s
+  for await (const msg of self) {                                // one message at a time
+    switch (msg.type) {
+      case 'add':
+        s = { ...s, total: s.total + msg.price }
+        break
+      case 'checkout': {
+        if (s.status === 'open') {
+          await d.step('charge', (key) =&gt; payments.charge(s.total, { key }))   // recorded: runs once
+          s = { ...s, status: 'paid' }
+        }
+        msg.reply(s)
+        break
+      }
+    }
+    yield s                                                      // everyone watching sees it
+  }
+}
 </code></pre>
 
-  <p>Each line gets its full explanation later: processes in the next section, durability in <a href="./server.html#durable">Server &amp; agents</a>, serving and connecting in <a href="./anywhere.html">Run anywhere</a>. A durable body picks up two habits, restoring from its last saved state and running side effects as recorded steps, and is otherwise the code you would have written anyway. The support agent is the same again: a process that calls the order process as a tool, and waits on a person's approval the way any call waits for its answer.</p>
+  <p>Serving it, and following one order from a page, is a few more lines:</p>
+
+<pre><code data-ts>
+// the server
+const defs = { order: define(durable(order, { store, key: (a: { id: string }) =&gt; a.id })) }
+await serve(defs, { port: 4321 })
+
+// a browser tab, or another service
+const a17 = connect&lt;typeof defs&gt;(webSocketTransport('wss://shop.example')).lookup('order', { id: 'a17' })
+mount(el, span({}, () =&gt; a17()?.status ?? 'loading'))           // live status, updated in place
+await a17.call({ type: 'checkout', callId: 'a17-checkout' })
+</code></pre>
+
+  <p>What matters is what you didn't have to write:</p>
+
+  <ul>
+    <li><strong>No queue or lock.</strong> The mailbox hands the process one message at a time, so a double-clicked button or a retried webhook can't run two checkouts at once. The second finds the order paid and skips the charge.</li>
+    <li><strong>No workflow engine.</strong> If the server dies mid-checkout, the next lookup restores the saved state and redelivers the message. A charge that completed is answered from the journal instead of running again; one cut off in flight retries under the same <code>key</code>, so the payment provider can recognize it.</li>
+    <li><strong>No status endpoint, socket event, or client cache.</strong> The page reads the process itself. When the status changes, a small patch crosses the connection and only that <code>span</code> updates.</li>
+    <li><strong>No separate tool layer for the agent.</strong> A support agent looks up the same order and sends it the same <code>call</code>. Its tools are processes, and a person's approval is a call that hasn't been answered yet.</li>
+  </ul>
+
+  <p>Each piece gets its full explanation later: processes in the next section, durability and agents in <a href="./server.html#durable">Server &amp; agents</a>, serving and connecting in <a href="./anywhere.html">Run anywhere</a>. The body picks up two durable habits, restoring from <code>d.restored</code> and running side effects through <code>d.step</code>. Everything else is the code you would write for an in-memory process.</p>
 
   <h3>What one model buys you</h3>
 
@@ -89,8 +132,6 @@ const orders = connect&lt;Orders&gt;(webSocketTransport('wss://…'))          /
     <li><strong>One thing to learn.</strong> State is a variable, input is a message, output is a <code>yield</code>, cleanup is <code>finally</code>. The vocabulary for a payment workflow is the vocabulary for an agent run and for the screen that shows it.</li>
     <li><strong>The same guarantees everywhere.</strong> Each process handles one message at a time and cancels through one signal. Two webhooks for the same order can't interleave, for the same reason two quick clicks can't.</li>
     <li><strong>Crash safety as a wrapper, not a platform.</strong> <code>durable</code> journals each message and each step to a store behind an eight-method interface, in-memory or SQLite or your own database, and recovery loads one snapshot rather than replaying history. The store is fenced, so two servers can't both commit progress for the same order.</li>
-    <li><strong>Agents without a framework.</strong> Tools are processes, approval is an unanswered call, and a run interrupted by a crash resumes from its journal without asking the model again.</li>
-    <li><strong>No glue layer.</strong> A client reads the workflow itself, over a connection, receiving small patches as its state changes. There is no status table to mirror and no event to publish and invalidate.</li>
     <li><strong>One way to test, one way to look inside.</strong> A test sends messages and checks what comes out, whether the process is a payment flow, a chat room, or an agent. The inspector shows them on one timeline.</li>
   </ul>
 
