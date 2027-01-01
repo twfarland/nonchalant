@@ -82,6 +82,12 @@ export interface DurableOpts<T, Args, S extends Store = Store> {
   /** Told after a message is dead-lettered. */
   onPoison?: (key: string, dead: DeadLetter) => void
   /**
+   * Told of a cast this activation took but could not journal because another
+   * activation owns the key (its append was refused with `Fenced`): the cast
+   * is not delivered here, so route it to the owner. Default: `console.error`.
+   */
+  onLost?: (key: string, msg: Json) => void
+  /**
    * How long a message may go unacknowledged before a `scheduler` presumes
    * the activation handling it is gone and wakes the key. Set it above your
    * slowest message (a `sleep` sets its own deadline instead). Default 30s,
@@ -98,6 +104,20 @@ export interface DurableOpts<T, Args, S extends Store = Store> {
 export type DurableCall = { readonly callId: string; readonly reply: (res: never) => void }
 
 type Reply = (res: Json | Promise<never>) => void
+
+// A call is a message whose `reply` is its own enumerable property, as core's
+// call builds it. A cast delivered over the wire carries an inert, hidden one.
+const isCall = (msg: unknown): boolean => {
+  const d = typeof msg === 'object' && msg !== null ? Object.getOwnPropertyDescriptor(msg, 'reply') : undefined
+  return d !== undefined && d.enumerable === true && typeof d.value === 'function'
+}
+
+// a cast handed to the body: a call member sent as one finds a `reply` that
+// does nothing, on the first delivery and on replay from the log alike
+const inertCast = (msg: Json): Json =>
+  typeof msg !== 'object' || msg === null || Array.isArray(msg) || Object.hasOwn(msg, 'reply')
+    ? msg
+    : Object.defineProperty({ ...msg }, 'reply', { value: (): void => {}, enumerable: false })
 
 // rejects on abort: a disposed process must not wake up and run the effects after its sleep
 export const delay = (ms: number, signal: AbortSignal): Promise<void> =>
@@ -133,6 +153,10 @@ export function durable<T extends Json, In extends Json | DurableCall, Args>(
 
   return async function* (self: Self<In>, args: Args): AsyncGenerator<T> {
     const key = opts.key(args)
+    const lost = (msg: Json): void => {
+      if (opts.onLost !== undefined) opts.onLost(key, msg)
+      else console.error(`nonchalant/durable: a cast to '${key}' was not journaled: another activation owns the key`, msg)
+    }
     const loaded = await store.load(key)
     const { epoch } = loaded
 
@@ -244,8 +268,10 @@ export function durable<T extends Json, In extends Json | DurableCall, Args>(
     // Calls need nothing: the crash rejects every call it leaves unanswered.
     const held: In[] = []
     const keep = (msg: In): void => {
-      if (typeof (msg as { reply?: unknown }).reply === 'function') return
-      if (self.signal.aborted) self.cast(msg)
+      if (isCall(msg)) return
+      // superseded: this instance ends without restarting, so the owner must get it
+      if (superseded) lost(msg as Json)
+      else if (self.signal.aborted) self.cast(msg)
       else held.push(msg)
     }
     // one reader of the outside mailbox; on abort it lets go before the casts
@@ -253,7 +279,8 @@ export function durable<T extends Json, In extends Json | DurableCall, Args>(
     const inbound = self[Symbol.asyncIterator]()
     self.signal.addEventListener('abort', () => {
       void inbound.return?.()
-      for (const msg of held.splice(0)) self.cast(msg)
+      for (const msg of held.splice(0)) if (superseded) lost(msg as Json)
+      else self.cast(msg)
     }, { once: true })
     const journal = (msg: In): void => {
       unjournaled++
@@ -262,7 +289,7 @@ export function durable<T extends Json, In extends Json | DurableCall, Args>(
         if (broken) return keep(msg)
         try {
           const { reply, callId } = msg as { reply?: Reply; callId?: unknown }
-          if (typeof reply !== 'function') {
+          if (!isCall(msg) || typeof reply !== 'function') {
             push({ seq: await store.append(key, epoch, msg as Json, undefined, now() + redeliverAfter), msg: msg as Json })
             return
           }
@@ -281,8 +308,10 @@ export function durable<T extends Json, In extends Json | DurableCall, Args>(
           broken = true
           // Fenced: the key is another activation's, and this cast was never
           // written down, so it is not delivered (docs/server.md)
-          if (e instanceof Fenced) superseded = true
-          else keep(msg)
+          if (e instanceof Fenced) {
+            superseded = true
+            if (!isCall(msg)) lost(msg as Json)
+          } else keep(msg)
           fail(e)
         } finally {
           unjournaled--
@@ -343,7 +372,7 @@ export function durable<T extends Json, In extends Json | DurableCall, Args>(
           replied = true
           answers.push([callId, res])
         }
-        return { value: (callId === undefined ? msg : { ...(msg as object), reply }) as In, done: false }
+        return { value: (callId === undefined ? inertCast(msg) : { ...(msg as object), reply }) as In, done: false }
       },
     })
 

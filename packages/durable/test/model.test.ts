@@ -50,7 +50,7 @@ type ModelStore = { epoch: number; appended: number; cursor: number; snapshot: n
 type ModelAct = { live: boolean; id: number; epoch: number; handling: number; stage: string; idx: number; inflight: boolean; replies: number[]; outcome: string; newest: boolean; broken: boolean; accepted: number; queued: boolean }
 type ModelCall = { act: number; st: string; value: number }
 type ModelTx = { writes: number[][]; journaled: number[][]; answered: number[] }
-type State = { store: ModelStore; h1: ModelAct; h2: ModelAct; calls: ModelCall[]; runs: number[][]; now: number; drainFor: number; tx?: ModelTx }
+type State = { store: ModelStore; h1: ModelAct; h2: ModelAct; calls: ModelCall[]; runs: number[][]; reported: number; now: number; drainFor: number; tx?: ModelTx }
 type Row = Partial<State> & { a: string; p: Record<string, string | number | boolean> }
 
 const here = dirname(fileURLToPath(import.meta.url))
@@ -249,7 +249,10 @@ async function replay(rows: Row[], where: string, withTx: boolean): Promise<void
   const store = faulty(inner, (key) => ran.push(key))
   const gates = new Map<number, Gate>()
   const rcv = withTx ? receiving() : undefined
-  const run = durable(proc(gates, ran, rcv?.rx), { store, key: () => KEY, now: () => clock, maxAttempts: MAX_ATTEMPTS, redeliverAfter: R })
+  let lost = 0
+  const run = durable(proc(gates, ran, rcv?.rx), {
+    store, key: () => KEY, now: () => clock, maxAttempts: MAX_ATTEMPTS, redeliverAfter: R, onLost: () => void lost++,
+  })
   const ended = new Map<number, Ended>()
   const holds = new Map<number, number>()
 
@@ -468,6 +471,7 @@ async function replay(rows: Row[], where: string, withTx: boolean): Promise<void
       }, `${at}: local writes and the receiver`).toStrictEqual(model.tx)
     }
 
+    expect(lost, `${at}: casts handed to onLost`).toBe(model.reported)
     expect([...runs].sort(), `${at}: effect runs`).toStrictEqual(model.runs.map(([seq, idx, count]) => [`${seq},${idx}`, count]).sort())
   }
 }

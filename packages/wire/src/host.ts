@@ -180,7 +180,7 @@ export function expose(reg: Exposable, transport: Transport, opts?: ExposeOpts):
           const w = watches.get(msg.ref)
           if (w === undefined || w.proc.cast === undefined) return // fire-and-forget: nowhere to report
           const m = screen(msg.msg, w.name, 'cast', reg)
-          if (!(m instanceof Error)) w.proc.cast(m)
+          if (!(m instanceof Error)) w.proc.cast(inert(m))
           return
         }
         case 'call': {
@@ -228,4 +228,16 @@ export function expose(reg: Exposable, transport: Transport, opts?: ExposeOpts):
     stopAll()
     unsubscribe()
   }
+}
+
+/**
+ * A cast as delivered: given a `reply` that does nothing, not enumerable, so
+ * a call member a client sent as a cast (names that declare no `calls` are
+ * not screened for it) finds one instead of crashing a process others share.
+ * Not enumerable, so it is not journaled, spread, or told apart from a call:
+ * a call's `reply` is its own enumerable property.
+ */
+export function inert(msg: Json): Json {
+  if (typeof msg !== 'object' || msg === null || Array.isArray(msg) || Object.hasOwn(msg, 'reply')) return msg
+  return Object.defineProperty({ ...msg }, 'reply', { value: (): void => {}, enumerable: false })
 }

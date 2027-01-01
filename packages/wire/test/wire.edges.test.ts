@@ -247,6 +247,19 @@ describe('cast and call', () => {
     teardown()
   })
 
+  it('with no declaration, a call member sent as a cast finds an inert reply instead of crashing the process', async () => {
+    const { reg, link, client, teardown } = tallyHost()
+    client.send({ op: 'lookup', ref: 'r1', name: 'tally', v: 3 })
+    await until(() => client.received.length === 1)
+    client.send({ op: 'cast', ref: 'r1', msg: { type: 'read' } })
+    client.send({ op: 'call', ref: 'r1', id: 1, msg: { type: 'read' } })
+    await link.settle()
+    await until(() => client.received.some((m) => m.op === 'reply'))
+    expect(client.received.filter((m) => m.op === 'reply' || m.op === 'raise')).toStrictEqual([{ op: 'reply', ref: 'r1', id: 1, value: 2 }])
+    expect(reg.lookup('tally').error).toBeUndefined()
+    teardown()
+  })
+
   it('declarations cover only the names they list, and an inherited key declares nothing', async () => {
     const { link, client, teardown } = tallyHost((reg) => ({ ...reg, calls: { other: ['bump'] } }))
     client.send({ op: 'lookup', ref: 'r1', name: 'tally', v: 3 })

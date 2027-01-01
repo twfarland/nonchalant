@@ -212,7 +212,7 @@ The protocol, its codec, transports, and both ends of a connection. Isomorphic.
 |---|---|---|
 | `lookup` | `(name: string, ...args: unknown[]) => unknown` | Resolves a client lookup. Throwing answers the lookup with a raise. |
 | `admit?` | `(name: string, msg: { type: string } & { [key: string]: Json }, how: { op: 'cast' \| 'call' }) => Json \| undefined` | Screens each client message for the process looked up under `name`. Return it, or a replacement (say, with the sender stamped from the session), to deliver it; return `undefined` or throw to refuse it. A refused call rejects; a refused cast is dropped. Runs after the host's own check that the message is an object with a string `type`, which applies with or without `admit`. `how.op` says whether it arrived as a cast or a call. |
-| `calls?` | `{ [name: string]: readonly string[] }` | The message types that are calls, per exposed name. For a listed name a cast of a call type is dropped and a call of any other type raises `message refused: not a call`, so a client cannot hand a body a call member with no `reply`, nor pin a call no case answers. An unlisted name is unchecked: list every exposed name whose process takes calls. |
+| `calls?` | `{ [name: string]: readonly string[] }` | The message types that are calls, per exposed name. For a listed name a cast of a call type is dropped and a call of any other type raises `message refused: not a call`, so a client cannot hand a body a call member with no `reply`, nor pin a call no case answers. An unlisted name is not screened, though a call member cast to it finds an inert `reply` rather than crashing the body: list every exposed name whose process takes calls. |
 | `principal?` | `string` | Who the session acts for. A string `callId` in a call's message is rewritten into this principal's namespace before delivery, so one client cannot collide with, or read, another's recorded answers by reusing an id. Omit to deliver ids untouched. |
 
 `ExposeOpts`:
@@ -274,6 +274,7 @@ storage port. Isomorphic. [Processes on the server](server.md) is the guide.
 | `migrate` | none | `(old: Json, from: number) => T`: brings a snapshot committed under another version up to date. Required once `version` moves. |
 | `maxAttempts` | no limit | How many times one message may crash the process before it is dead-lettered and the cursor steps past it. |
 | `onPoison` | none | `(key: string, dead: DeadLetter) => void`: told after a message is dead-lettered. |
+| `onLost` | `console.error` | `(key: string, msg: Json) => void`: told of a cast this activation took but could not journal because another activation owns the key; route it to the owner. |
 | `redeliverAfter` | `30_000` | How long a message may go unacknowledged before its key is due and a `scheduler` wakes it, presuming the activation handling it gone. Set it above your slowest message; a `sleep` sets its own deadline. |
 
 `SchedulerOpts`:

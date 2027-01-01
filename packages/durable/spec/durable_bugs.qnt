@@ -26,3 +26,7 @@ module buggyLatestSkipsStarted {
 module buggyEvictMidAppend {
   import durable(BUGS = Set("evictMidAppend")).* from "./durable"
 }
+
+module buggySilentFence {
+  import durable(BUGS = Set("silentFence")).* from "./durable"
+}

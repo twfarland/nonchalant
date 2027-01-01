@@ -349,9 +349,13 @@ is how work in flight is stopped.
 A cast is durable once it is journaled, not before. If another activation
 claims the key while a cast's append is in flight (another host's lookup, or
 an explicit `evict()` followed by a new lookup), the append is refused with
-`Fenced` and the cast is not delivered: the old activation no longer owns the
-log, and it ends. Send a call with a `callId` where the sender must know the
-message landed; a retry under the same id is safe. `findings.test.ts`
+`Fenced`: the old activation no longer owns the log, and it ends. The cast,
+and any it took after, is not delivered there but handed to `onLost(key,
+msg)` (default `console.error`), which is where to route it to the owner —
+a cast through whatever reaches the key's current host. Send a call with a
+`callId` where the sender must know the message landed; a retry under the
+same id is safe. `findings.test.ts` ("lostCasts") pins the report, and the
+model's `fencedCastsReported` checks it. `findings.test.ts`
 ("evictionKeepsCasts") pins the idle-eviction case, and the model's
 `evictionKeepsCasts` checks it (`packages/durable/spec/README.md`).
 

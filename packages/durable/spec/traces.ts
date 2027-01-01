@@ -66,6 +66,7 @@ export function project(raw: Record<string, Value>): Record<string, unknown> {
     h2: act(acts.get('h2')!),
     calls: [...(world['calls'] as Map<number, Rec>)].sort(([a], [b]) => a - b).map(([, c]) => c),
     runs: [...(ghost['runs'] as Map<Value, number>)].filter(([, n]) => n > 0).map(([k, n]) => [...(k as number[]), n]).sort((a, b) => a[0]! - b[0]! || a[1]! - b[1]!),
+    reported: ghost['reported'],
     now: s['now'],
     drainFor: s['drainFor'],
   }

@@ -124,6 +124,7 @@ module durable {
     flags: Set[str],                     // violations seen on a transition
     leasedUntil: int,                    // the last lease `due` handed out, until a write moves the wake
     wakes: int,                          // keys handed out by `due`
+    reported: int,                       // casts refused by a fence and handed to onLost
   }
 
   // ---------- state ----------
@@ -154,7 +155,7 @@ module durable {
     ghost' = {
       runs: tuples(SEQS, IDX).mapBy(_ => 0), lost: tuples(SEQS, IDX).mapBy(_ => 0), recLog: Set(),
       staleRuns: ACTS.mapBy(_ => 0), commits: List(), acked: Set(), attempts: SEQS.mapBy(_ => 0),
-      flags: Set(), leasedUntil: NONE, wakes: 0,
+      flags: Set(), leasedUntil: NONE, wakes: 0, reported: 0,
     },
     now' = 0,
     drainFor' = -1,
@@ -290,30 +291,42 @@ module durable {
     all {
       a.live,
       not(world.sent.contains(m)),
-      // a refused append leaves the activation broken; a broken one journals nothing more (the
-      // code hands such casts back to the mailbox for a restart, which the model does not follow)
+      // a refused append leaves the activation broken, fenced by a later load: it journals
+      // nothing more, and each cast it takes goes straight to onLost
       acts' = if (a.broken) acts
         else acts.set(h, { ...a, accepted: a.accepted.append(m), startedAt: if (a.accepted.length() == 0) now else a.startedAt }),
       world' = { ...world, sent: world.sent.union(Set(m)) },
-      store' = store, ghost' = ghost, now' = now,
+      store' = store, ghost' = if (a.broken) report(ghost, 1) else ghost, now' = now,
     }
   }
 
   pure def rest(l: List[int]): List[int] = if (l.length() > 0) l.slice(1, l.length()) else List()
 
   /** The appender's turn for the oldest accepted cast: append and push, or break on a fence. */
+  // a cast the log refused (a later load fenced this activation): handed to
+  // onLost, never dropped in silence
+  pure def report(g: Ghost, n: int): Ghost =
+    if (bug("silentFence")) { ...g, flags: g.flags.union(Set("castSilent")) } else { ...g, reported: g.reported + n }
+
+  /**
+   * The appender writes the oldest accepted cast. It runs on after a fenced
+   * activation ends; once one append is refused, the casts queued behind it
+   * never reach the store, so all of them are reported together.
+   */
   action appendCast(h: str): bool = {
     val a = acts.get(h)
     val m = if (a.accepted.length() > 0) a.accepted[0] else 0
     // the next one's append begins as this one lands
     val a1 = { ...a, accepted: rest(a.accepted), startedAt: now }
     val j = journal(a1, store, world.calls, m, a.startedAt)
+    val refused = not(a.live) or a.broken or stale(a1, store)
+    val dropped = if (not(a.live) or a.broken) { ...a1, accepted: List() } else { ...j.a, accepted: List() }
     all {
-      a.live, a.accepted.length() > 0,
-      store' = if (a.broken) store else j.s,
-      acts' = acts.set(h, if (a.broken) a1 else j.a),
-      world' = { ...world, calls: if (a.broken) world.calls else j.calls },
-      ghost' = ghost, now' = now,
+      a.accepted.length() > 0, a.live or a.outcome == "fenced",
+      store' = if (not(a.live) or a.broken) store else j.s,
+      acts' = acts.set(h, if (refused) dropped else j.a),
+      world' = { ...world, calls: if (not(a.live) or a.broken) world.calls else j.calls },
+      ghost' = if (refused) report(ghost, a.accepted.length()) else ghost, now' = now,
     }
   }
 
@@ -702,6 +715,8 @@ module durable {
 
   /** A cast an evicted instance had taken is journaled, never refused by the load that followed the eviction. */
   val evictionKeepsCasts = not(ghost.flags.contains("castLost"))
+  /** A cast a fenced activation took and could not journal is handed to onLost, not dropped. */
+  val fencedCastsReported = not(ghost.flags.contains("castSilent"))
 
   /** At most one journaled copy of the call is unacknowledged. */
   val oneCallInFlight = between(store.cursor + 1, store.appended).filter(q => isCall(store, q)).size() <= 1
@@ -729,7 +744,7 @@ module durable {
   val safety = recordedOnce and effectRunsBounded and recordedNeverRerun and staleRunsAtMostOne and cursorMonotonic
     and cursorBounded and staleEpochInert and answerStable and replyAfterCommit and noStrandedWork
     and deadLetterBound and ackedXorDead and deadKeepsCommitted and noIdleWaiter and fencedEnds and oneCallInFlight
-    and startedNeverSkipped and evictionKeepsCasts
+    and startedNeverSkipped and evictionKeepsCasts and fencedCastsReported
     and oneWakePerLease and redeliveryFenced
 
   val all_ = safety and eventuallyAcknowledged and eventuallyWoken

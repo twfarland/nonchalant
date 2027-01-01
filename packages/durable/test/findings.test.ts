@@ -350,3 +350,57 @@ describe('evictionKeepsCasts: a registry evicting an instance whose append is in
     }
   })
 })
+
+describe('lostCasts: a cast a superseded activation could not journal', () => {
+  it('is handed to onLost rather than dropped in silence', async () => {
+    const store = memoryStore()
+    const lost: [string, unknown][] = []
+    const counter: DurableProc<number, Work, void> = async function* (self, _args, d) {
+      let n = d.restored ?? 0
+      yield n
+      for await (const _msg of self) yield ++n
+    }
+    const p = spawn(durable(counter, { store, key: (): string => 'k', onLost: (key, msg) => void lost.push([key, msg]) }), undefined)
+    await settle()
+    await store.load('k') // another host claims the key
+    p.cast({ type: 'work' })
+    await settle()
+    expect(lost).toStrictEqual([['k', { type: 'work' }]])
+    expect(await store.pending('k', 0)).toStrictEqual([])
+    p[Symbol.dispose]()
+  })
+})
+
+describe('castAsCall: a call member cast to a durable process', () => {
+  type Msg = Call<{ type: 'ask'; callId: string }, number> | Cast<{ type: 'bump' }>
+  const asker: DurableProc<number, Msg, void> = async function* (self, _args, d) {
+    let n = d.restored ?? 0
+    yield n
+    for await (const msg of self) {
+      switch (msg.type) {
+        case 'ask':
+          msg.reply(n)
+          break
+        case 'bump':
+          n++
+          break
+      }
+      yield n
+    }
+  }
+
+  it('finds an inert reply when first delivered and on replay, so it is handled rather than poisoning the key', async () => {
+    const store = memoryStore()
+    const open = () => spawn(durable(asker, { store, key: (): string => 'k', maxAttempts: 2 }), undefined)
+    const p = open()
+    const untyped = p.cast as unknown as (msg: { type: 'ask'; callId: string }) => void
+    untyped({ type: 'ask', callId: 'c1' })
+    p.cast({ type: 'bump' })
+    await settle()
+    expect(p.error).toBeUndefined()
+    expect(p()).toBe(1)
+    expect((await store.load('k')).cursor).toBe(2)
+    expect(await store.result('k', 'c1')).toBeUndefined() // a cast's inert reply records nothing
+    p[Symbol.dispose]()
+  })
+})

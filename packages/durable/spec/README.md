@@ -33,6 +33,7 @@ Safety, every state (`safety`):
 | `fencedEnds` | an activation refused with `Fenced` ends; it does not crash into a restart |
 | `oneCallInFlight` | at most one unacknowledged copy of a call |
 | `evictionKeepsCasts` | a cast an evicted instance had taken and not yet journaled is never refused by the load after the eviction |
+| `fencedCastsReported` | a cast a fenced activation took and could not journal (refused, or queued behind a refusal, or sent after one) is handed to `onLost`, never dropped in silence; the replay compares the model's `reported` count with the real `onLost` calls at every step |
 | `startedNeverSkipped` | `latest()` never passes over a message an earlier activation started |
 | `oneWakePerLease`, `redeliveryFenced` | `due` never hands out a leased key; a wake that meets a live activation fences it, and nothing commits twice |
 
@@ -76,6 +77,12 @@ npx -y pnpm@10.33.0 quint run --main=buggyLatestStrands --step=faultyStep --inva
 - `buggyFencedCrash` (`fencedEnds`): a superseded activation's handler threw, and
   the attempt record it then wrote was refused. The `Fenced` escaped as a crash,
   so `restart: 'on-crash'` reloaded and claimed the key back from its owner.
+
+- `buggySilentFence` (`fencedCastsReported`): a cast whose append a later
+  load refused was dropped, as were the casts queued behind it and any sent
+  to the broken activation after; nothing was told. Now each goes to
+  `onLost`. Found by review; no idle eviction is needed, only a second
+  activation of the key (another host).
 
 - `buggyEvictMidAppend` (`evictionKeepsCasts`): a cast is taken off the
   mailbox (`sendCast`) and journaled later (`appendCast`). The durable hold

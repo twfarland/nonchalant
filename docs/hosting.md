@@ -137,9 +137,14 @@ as calls (its `Call<…>` members; `[]` for none). For a listed name the host
 drops a cast of a call type and answers a call of any other type with a
 `WireError` (`message refused: not a call`), before `admit` runs
 (`wire.edges.test.ts`: `declared calls refuse …`). A name left out is not
-checked, because nothing at run time says which of its types are calls: a
-client can then crash a body that replies to every case it is sent, so
-declare `calls` for every name a client may reach. A gateway declares them
+screened, because nothing at run time says which of its types are calls, but
+it is not left open either: every cast the host delivers carries an inert,
+non-enumerable `reply`, so a call member sent as a cast finds one that does
+nothing instead of crashing the process (`wire.edges.test.ts`: `with no
+declaration …`; a durable process gives its casts the same on replay,
+`findings.test.ts` "castAsCall"). A cast member sent as a call still waits
+unanswered, held by `maxCallsPerConnection`, so declare `calls` for every
+name a client may reach. A gateway declares them
 as its `calls`; with no `scope`, pass them to `serve` as its `calls` option,
 which applies to every connection whose gateway declares none
 (`host.test.ts`: `serve's calls keeps a call member …`). `admit`'s `op` can
