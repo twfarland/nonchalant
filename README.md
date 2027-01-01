@@ -7,27 +7,32 @@
 > migration path. Read it, run the demos, take the ideas — but do not put it in
 > production.
 
-Application state, written as plain async generators. Your page updates exactly
-where something changed, and the same code runs in a worker, another tab, or on
-your server.
+One way to write application state, from a button to a server-side workflow
+to an AI agent. Each piece is a plain async generator: the page updates exactly
+where it changed, and the same code moves to a worker or a server, or survives
+a restart, without being rewritten.
 
 **[Read the site](https://twfarland.github.io/nonchalant/)**: an overview, a
 guide, live demos, the documentation, and the example gallery.
 
 ## Why it exists
 
-Most apps assemble their state from a handful of tools: hooks or signals for
-component state, a store for shared state, a query cache for server data, a
-socket layer to keep live data in sync, and a workflow engine for long-running
-backend jobs. Each has its own API, lifecycle, and ways to fail, and when a
-piece of state outgrows one, it gets rewritten for the next. They share the
-same bugs, too: clicks interleaving with half-finished work, handlers holding
-an old render's props, missing dependencies, responses that land after the user
-has moved on, and re-renders caused by changes a component doesn't even show.
+A typical TypeScript app keeps its state in five or six tools, each very good
+at its own layer: React hooks or Solid signals for components, Redux or Zustand
+for shared state, TanStack Query for server data, Socket.io or Liveblocks for
+live updates, Temporal or Inngest for work that must survive a restart, and
+LangGraph or the Vercel AI SDK once an agent arrives. The cost is at the seams.
+Each has its own lifecycle, cancellation, errors, and tests; state that
+outgrows one is rewritten for the next; and a good share of app code exists
+only to keep them in step, invalidating a cache when a socket speaks or
+mirroring a workflow's status into something the UI can poll. The bugs repeat
+at every layer, too: actions racing each other, callbacks reading stale values,
+responses that land after the user has moved on.
 
-Nonchalant replaces them with one primitive, and it is one JavaScript already
-has. An async generator keeps state in local variables, takes input in order
-with `for await`, publishes with `yield`, and cleans up in `finally`. That is
+Nonchalant covers all of those layers with one primitive, and it is one
+JavaScript already has. An async generator keeps state in local variables,
+takes input in order with `for await`, publishes with `yield`, and cleans up in
+`finally`. That is
 nearly everything a piece of application state needs. Nonchalant runs the
 generator as a **process**, and `spawn` returns a typed handle for reading its
 state, sending it messages, and disposing it.

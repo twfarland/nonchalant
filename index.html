@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Nonchalant: application state as processes</title>
-<meta name="description" content="A TypeScript library where async generators own application state. The page updates only where the state changed, and the same process runs in a worker, another tab, or on a server.">
+<meta name="description" content="One model for application state, from UI to durable workflows to AI agents. Async generators own the state; the page updates only where it changed, and the same process runs in a worker, another tab, or on a server.">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%23131312'/%3E%3Cpath d='M9 22V10l14 12V10' stroke='%23F5F5F4' stroke-width='2.5' fill='none' stroke-linecap='square'/%3E%3C/svg%3E">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -30,7 +30,7 @@
 <header class="mast" id="top">
   <div class="eyebrow">TypeScript &nbsp;·&nbsp; MIT &nbsp;·&nbsp; browser, worker, and server</div>
   <h1>Nonchalant</h1>
-  <p class="deck">Application state, written as plain async generators. Your page updates exactly where something changed, and the same code runs in a worker, another tab, or on your server.</p>
+  <p class="deck">One way to write application state, from a button to a server-side workflow to an AI agent. Each piece is a plain async generator: the page updates exactly where it changed, and the same code moves to a worker or a server, or survives a restart, without being rewritten.</p>
   <div class="cta">
     <a class="primary" href="./guide.html">Read the guide</a>
     <a href="#demos">See it run</a>
@@ -44,31 +44,56 @@
 </div>
 
 <section id="why">
-  <div class="sec-head"><span class="sec-num">01</span><h2>Why it exists</h2></div>
+  <div class="sec-head"><span class="sec-num">01</span><h2>One model instead of a stack</h2></div>
 
-  <p class="lede">Most apps assemble their state from a handful of tools, each with its own rules. Nonchalant replaces them with one idea.</p>
+  <p class="lede">A typical TypeScript app keeps its state in five or six tools, each very good at its own layer. Nonchalant asks whether one idea can cover all of them, and it turns out it can.</p>
 
-  <p>Component state lives in hooks or signals, shared state in a store, server data in a query cache. Live updates bring a socket layer, and long-running backend work brings a workflow engine. Each has its own API, its own lifecycle, and its own ways to fail. When a piece of state outgrows the tool it started in, it gets rewritten for the next one.</p>
-
-  <p>They also share the same bugs: two clicks racing each other, a callback reading a stale value, a dependency array missing an entry, a response that lands after the user has moved on, a component redrawing for a change it doesn't even show.</p>
-
-  <p>Nonchalant starts from something JavaScript already has. An async generator keeps state in local variables, takes input in order with <code>for await</code>, publishes with <code>yield</code>, and cleans up in <code>finally</code>. That is nearly everything a piece of application state needs. Nonchalant runs the generator as a <strong>process</strong> and supplies the rest: it delivers messages, updates the page precisely, and carries state across threads and networks.</p>
-
-  <p>The result is that one small primitive takes the place of several libraries:</p>
+  <p>Follow one piece of state through a growing app. It starts in a component, moves to a store when two screens need it, picks up a query cache once it comes from a server, gains a socket layer when other people can change it, and ends up in a workflow engine when it has to survive a restart. Add an AI feature and an agent framework joins the list. Each step is a different library with its own model:</p>
 
   <div class="scroll">
   <table>
-    <thead><tr><th>What you'd usually reach for</th><th>What it becomes here</th></tr></thead>
+    <thead><tr><th>Layer</th><th>What apps usually use</th><th>What it asks you to learn</th><th>In Nonchalant</th></tr></thead>
     <tbody>
-      <tr><td>A state library, or hooks and signals</td><td>A <code>let</code> inside a generator, updated in a loop</td></tr>
-      <tr><td>A query cache and a dependency-injection container</td><td>Asking for a process by name: the same name gets the same process</td></tr>
-      <tr><td>A socket layer that syncs a local copy</td><td>The same process, reached over a connection</td></tr>
-      <tr><td>A workflow engine</td><td>The same process, with its messages and side effects written down</td></tr>
+      <tr><td>Component state</td><td>React hooks, Solid or Svelte signals</td><td>Re-renders and dependency arrays, or a reactive graph</td><td>A <code>let</code> inside a generator</td></tr>
+      <tr><td>Shared state</td><td>Redux, Zustand, Pinia</td><td>Stores, actions, selectors</td><td>A process, found by name in a registry</td></tr>
+      <tr><td>Server data</td><td>TanStack Query, SWR</td><td>Query keys, cache lifetimes, invalidation</td><td>The same registry: one process per name and arguments</td></tr>
+      <tr><td>Live updates</td><td>Socket.io, Liveblocks, Phoenix Channels</td><td>Events or documents, synced into a local copy</td><td>The same process, reached over a connection</td></tr>
+      <tr><td>Durable workflows</td><td>Temporal, Inngest, Restate</td><td>Workflows and steps, run by a separate engine</td><td>The same process, wrapped in <code>durable</code></td></tr>
+      <tr><td>AI agents</td><td>LangGraph, Mastra, the Vercel AI SDK</td><td>Graphs, tool definitions, their own persistence</td><td>A process whose tools are processes</td></tr>
     </tbody>
   </table>
   </div>
 
-  <p>You learn one set of ideas. A piece of state can grow from a toggle into something shared, remote, or able to survive a restart, and the code that reads it stays the same the whole way.</p>
+  <p>None of these tools is a bad choice. The cost is at the seams between them. Each has its own lifecycle, its own way to cancel, its own story for errors and tests. State that outgrows one gets rewritten for the next. And a surprising share of application code exists only to keep them in step: invalidating the cache when the socket says so, mirroring a workflow's status into a table the UI can poll, wiring an agent's progress into a store.</p>
+
+  <p>The bugs tend to be the same ones, at every layer: two actions racing each other, a callback reading a stale value, a response that lands after the user has moved on.</p>
+
+  <h3>The same shape at every layer</h3>
+
+  <p>Nonchalant starts from something JavaScript already has. An async generator keeps state in local variables, takes input in order with <code>for await</code>, publishes with <code>yield</code>, and cleans up in <code>finally</code>. That is nearly everything a piece of application state needs, on a page or on a server. Nonchalant runs the generator as a <strong>process</strong> and supplies the rest: delivering messages, updating the page precisely, and carrying state across threads, networks, and restarts.</p>
+
+  <p>So the path above stops being a series of rewrites. The process stays the same, and only the line that says where it lives changes:</p>
+
+<pre><code data-ts>
+const cart = spawn(cartProc, undefined, { initial: empty })   // one widget's state
+const shop = registry({ cart: define(cartProc) })             // shared by name, cached by arguments
+const shop = connect&lt;Shop&gt;(webSocketTransport('wss://…'))     // held by a server, read the same way
+const shop = registry({ cart: define(durable(cartProc, opts)) }) // saved, so it survives a crash
+</code></pre>
+
+  <p>Each line gets its full explanation later: <code>spawn</code> in the next section, the registry and connections in <a href="./guide.html#registry">the guide</a> and <a href="./anywhere.html">Run anywhere</a>. An agent is the same again: a process that calls other processes as its tools, and waits on a person the way any call waits for an answer. Every one of these is read by the same view code, with the same bindings. (A durable body picks up two habits, restoring from its last saved state and running side effects as recorded steps; <a href="./server.html#durable">Server &amp; agents</a> covers both.)</p>
+
+  <h3>What one model buys you</h3>
+
+  <ul>
+    <li><strong>One thing to learn.</strong> State is a variable, input is a message, output is a <code>yield</code>, cleanup is <code>finally</code>. The vocabulary for a toggle is the vocabulary for a payment workflow and for an agent run.</li>
+    <li><strong>The same guarantees everywhere.</strong> Every process handles one message at a time and cancels through one signal. The reason two quick clicks can't corrupt a cart is the same reason two requests can't corrupt a chat room on the server.</li>
+    <li><strong>Growth without rewrites.</strong> When state needs to be shared, remote, or durable, you change where it is defined, not the code that reads it.</li>
+    <li><strong>No glue layer.</strong> The page reads the workflow itself, so there is no cache to invalidate and no status table to mirror. The first demo below is a durable job on a worker, read over a connection by the same kind of binding as a counter.</li>
+    <li><strong>One way to test, one way to look inside.</strong> A test sends messages and checks what comes out, whether the process is a form, a chat room, or an agent, and the inspector shows them all on one timeline.</li>
+  </ul>
+
+  <p>The pieces aren't new; they come from Erlang, signals, query caches, and durable execution, and <a href="#fit">Where it fits</a> credits each. What's new is that they share one primitive, small enough to read in a minute.</p>
 </section>
 
 <section id="idea">
@@ -147,8 +172,8 @@ mount(document.getElementById('app')!, div({},
       <a class="more" href="./anywhere.html">Run it anywhere →</a>
     </div>
     <div class="card">
-      <h4>One model, front to back</h4>
-      <p>A toggle, a shared cart, a cached query, a chat room on a server, an order that survives a crash, an AI agent waiting for a person's approval: each is the same shape. One library covers what would otherwise be a stack of them.</p>
+      <h4>Workflows and agents, same shape</h4>
+      <p>A chat room on a server, an order that survives a crash, an AI agent waiting for a person's approval: each is a process like the counter above, reached and rendered the same way. Durability is a wrapper, and tools are processes an agent calls.</p>
       <a class="more" href="./server.html">Servers, workflows, and agents →</a>
     </div>
     <div class="card">
@@ -224,7 +249,7 @@ mount(document.getElementById('app')!, div({},
   </table>
   </div>
 
-  <p>What's new is putting all of them behind one primitive. A piece of state can start as a widget, become shared, and move to a server without being rewritten, and the code that reads it never changes along the way. Making it durable keeps the same shape and asks for two extra habits in the body: it restarts from its last saved snapshot rather than resuming mid-generator, and its side effects go through recorded steps. <a href="./server.html#durable">Server &amp; agents</a> walks through both.</p>
+  <p>Putting them behind one primitive is the part that's new. Making a process durable keeps the same shape and asks for two extra habits in the body: it restarts from its last saved snapshot rather than resuming mid-generator, and its side effects go through recorded steps. <a href="./server.html#durable">Server &amp; agents</a> walks through both.</p>
 
   <h3>What it isn't</h3>
 

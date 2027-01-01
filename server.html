@@ -41,7 +41,7 @@
 <section id="intro">
   <p class="lede">A process with a mailbox, addressed by name, is what Erlang calls an actor, and actors have been a well-proven way to build servers for decades.</p>
 
-  <p>The <a href="./anywhere.html#server">previous page</a> put chat rooms on a server as plain processes. This page adds what backends need beyond that: state that survives a crash, timers that survive a restart, agents that call tools and wait for people, and queues. None of it introduces a new model. Each is the same process with a little more around it.</p>
+  <p>The <a href="./anywhere.html#server">previous page</a> put chat rooms on a server as plain processes. This page adds what backends need beyond that: state that survives a crash, timers that survive a restart, agents that call tools and wait for people, and queues. In most stacks this is where a workflow engine and an agent framework arrive, each with its own model, its own persistence, and glue code to show its progress in the UI. Here none of it introduces a new model. Each is the same process with a little more around it, and the page reads it with the same bindings as a counter.</p>
 </section>
 
 <section id="durable">
