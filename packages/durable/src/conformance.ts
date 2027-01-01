@@ -44,7 +44,7 @@ const fenced = async (write: Promise<unknown>): Promise<boolean> => {
 }
 
 const commit = (store: Store, key: string, epoch: number, cursor: number, snapshot: Json | undefined): Promise<void> =>
-  store.commit(key, epoch, { snapshot, version: 0, cursor, results: [] })
+  store.commit(key, epoch, { snapshot, version: 0, cursor, wakeAt: 0, results: [] })
 
 // where the second of two callers starts: with the first, or that many
 // microtask turns into it, so a read-modify-write with an await in the middle
@@ -99,7 +99,7 @@ export function storeConformance(
         const store = await fresh()
         const { epoch } = await store.load('k')
         const seq = await store.append('k', epoch, 'm')
-        await store.commit('k', epoch, { snapshot: { n: [1, 'two', null, true] }, version: 3, cursor: seq, results: [] })
+        await store.commit('k', epoch, { snapshot: { n: [1, 'two', null, true] }, version: 3, cursor: seq, wakeAt: 0, results: [] })
         const once = await store.load('k')
         const twice = await store.load('k')
         expect({ ...once, epoch: 0 }).toStrictEqual({ snapshot: { n: [1, 'two', null, true] }, version: 3, cursor: seq, epoch: 0 })
@@ -196,6 +196,89 @@ export function storeConformance(
         expect(await store.steps('k', two)).toStrictEqual([{ index: 0, name: 'other', result: 2 }])
         expect(await store.steps('k', two + 1)).toStrictEqual([])
       })
+
+      // a replay reads the first record, so a second may not replace it; a replayed sleep re-asserts its deadline this way
+      it('keeps the first record at an index already recorded, and still applies the later wake time', async () => {
+        const store = await fresh()
+        const { epoch } = await store.load('k')
+        const seq = await store.append('k', epoch, 'm')
+        await store.putStep('k', epoch, seq, 0, 'nap:deadline', 1000, 1000)
+        await store.putStep('k', epoch, seq, -1, 'attempt', 'Error: boom', 0)
+        await store.putStep('k', epoch, seq, 0, 'nap:deadline', 2000, 1000)
+        await store.putStep('k', epoch, seq, -1, 'attempt', 'Error: again')
+        expect(await store.steps('k', seq)).toStrictEqual([
+          { index: 0, name: 'nap:deadline', result: 1000 },
+          { index: -1, name: 'attempt', result: 'Error: boom' },
+        ])
+        expect(await store.due(999, 999, 10)).toStrictEqual([])
+        expect(await store.due(1000, 1000, 10)).toStrictEqual(['k'])
+      })
+    })
+
+    // ---------- values ----------
+
+    describe('values are stored as JSON', () => {
+      it('a value mutated after it is written, or after it is read, reads back as written', async () => {
+        const store = await fresh()
+        const { epoch } = await store.load('k')
+        const msg = { items: [1] }
+        const result = { ids: ['r1'] }
+        const seq = await store.append('k', epoch, msg, 'c1')
+        await store.putStep('k', epoch, seq, 0, 'charge', result)
+        msg.items.push(2)
+        result.ids.push('r2')
+        const [logged] = await store.pending('k', 0)
+        const [step] = await store.steps('k', seq)
+        ;(logged?.msg as { items: number[] }).items.push(3)
+        ;(step?.result as { ids: string[] }).ids.push('r3')
+        expect(await store.pending('k', 0)).toStrictEqual([{ seq, msg: { items: [1] }, callId: 'c1' }])
+        expect(await store.steps('k', seq)).toStrictEqual([{ index: 0, name: 'charge', result: { ids: ['r1'] } }])
+
+        const snapshot = { n: [1] }
+        const answer = { ok: [true] }
+        const dead = { seq, msg: { items: [1] }, callId: 'c1', error: 'Error: x' }
+        await store.commit('k', epoch, { snapshot, version: 0, cursor: seq, results: [['c1', answer]], dead, wakeAt: 0 })
+        snapshot.n.push(2)
+        answer.ok.push(false)
+        dead.msg.items.push(2)
+        ;((await store.load('k')).snapshot as { n: number[] }).n.push(3)
+        ;((await store.result('k', 'c1')) as { ok: boolean[] }).ok.push(false)
+        ;((await store.dead('k'))[0]?.msg as { items: number[] }).items.push(3)
+        expect((await store.load('k')).snapshot).toStrictEqual({ n: [1] })
+        expect(await store.result('k', 'c1')).toStrictEqual({ ok: [true] })
+        expect(await store.dead('k')).toStrictEqual([{ seq, msg: { items: [1] }, callId: 'c1', error: 'Error: x' }])
+      })
+
+      it('a value JSON holds loosely reads back as JSON would give it', async () => {
+        const store = await fresh()
+        const loose = { a: 1, gone: undefined, nan: Number.NaN, inf: Number.POSITIVE_INFINITY, list: [undefined, 2], when: new Date(0) } as unknown as Json
+        const asJson = { a: 1, nan: null, inf: null, list: [null, 2], when: '1970-01-01T00:00:00.000Z' }
+        const { epoch } = await store.load('k')
+        const seq = await store.append('k', epoch, loose)
+        await store.putStep('k', epoch, seq, 0, 'loose', loose)
+        expect((await store.pending('k', 0))[0]?.msg).toStrictEqual(asJson)
+        expect((await store.steps('k', seq))[0]?.result).toStrictEqual(asJson)
+        await store.commit('k', epoch, { snapshot: loose, version: 0, cursor: seq, results: [['c1', loose]], wakeAt: 0 })
+        expect((await store.load('k')).snapshot).toStrictEqual(asJson)
+        expect(await store.result('k', 'c1')).toStrictEqual(asJson)
+      })
+
+      it('a value JSON cannot hold rejects the write, and the write changes nothing', async () => {
+        const store = await fresh()
+        const bad = { n: 1n } as unknown as Json
+        const rejects = async (write: Promise<unknown>): Promise<boolean> => write.then(() => false, () => true)
+        const { epoch } = await store.load('k')
+        expect(await rejects(store.append('k', epoch, bad))).toBe(true)
+        expect(await store.pending('k', 0)).toStrictEqual([])
+        const seq = await store.append('k', epoch, 'm')
+        expect(await rejects(store.putStep('k', epoch, seq, 0, 'bad', bad, 100))).toBe(true)
+        expect(await store.steps('k', seq)).toStrictEqual([])
+        expect(await rejects(store.commit('k', epoch, { snapshot: 1, version: 0, cursor: seq, results: [['c1', bad]], wakeAt: 0 }))).toBe(true)
+        expect(await store.result('k', 'c1')).toBe(undefined)
+        expect(await store.due(100, 100, 10)).toStrictEqual([])
+        expect({ ...(await store.load('k')), epoch: 0 }).toStrictEqual({ snapshot: undefined, version: 0, cursor: 0, epoch: 0 })
+        expect(await store.pending('k', 0)).toStrictEqual([{ seq, msg: 'm' }])
+      })
     })
 
     // ---------- commit ----------
@@ -211,12 +294,25 @@ export function storeConformance(
         expect(await store.pending('k', one)).toStrictEqual([{ seq: two, msg: 'b' }])
       })
 
+      it('deletes the log and the steps up to the cursor, and keeps the rest', async () => {
+        const store = await fresh()
+        const { epoch } = await store.load('k')
+        const one = await store.append('k', epoch, 'a')
+        const two = await store.append('k', epoch, 'b')
+        await store.putStep('k', epoch, one, 0, 'first', 1)
+        await store.putStep('k', epoch, two, 0, 'second', 2)
+        await commit(store, 'k', epoch, one, 1)
+        expect(await store.pending('k', 0)).toStrictEqual([{ seq: two, msg: 'b' }])
+        expect(await store.steps('k', one)).toStrictEqual([])
+        expect(await store.steps('k', two)).toStrictEqual([{ index: 0, name: 'second', result: 2 }])
+      })
+
       it('records the answers given, per key, and nothing for a call never answered', async () => {
         const store = await fresh()
         const { epoch } = await store.load('k')
         const seq = await store.append('k', epoch, 'a')
         const answers: [string, Json][] = [['c1', 'receipt'], ['c2', { ok: true }], ['c3', null], ['c4', 0], ['c5', false]]
-        await store.commit('k', epoch, { snapshot: 1, version: 0, cursor: seq, results: answers })
+        await store.commit('k', epoch, { snapshot: 1, version: 0, cursor: seq, wakeAt: 0, results: answers })
         for (const [callId, answer] of answers) expect(await store.result('k', callId)).toStrictEqual(answer)
         expect(await store.result('k', 'c6')).toBe(undefined)
         expect(await store.result('other', 'c1')).toBe(undefined)
@@ -226,9 +322,9 @@ export function storeConformance(
         const store = await fresh()
         const { epoch } = await store.load('k')
         const one = await store.append('k', epoch, 'a')
-        await store.commit('k', epoch, { snapshot: 1, version: 0, cursor: one, results: [['c1', 'first']] })
+        await store.commit('k', epoch, { snapshot: 1, version: 0, cursor: one, wakeAt: 0, results: [['c1', 'first']] })
         const two = await store.append('k', epoch, 'b')
-        await store.commit('k', epoch, { snapshot: 2, version: 0, cursor: two, results: [] })
+        await store.commit('k', epoch, { snapshot: 2, version: 0, cursor: two, wakeAt: 0, results: [] })
         expect(await store.result('k', 'c1')).toBe('first')
       })
 
@@ -236,9 +332,9 @@ export function storeConformance(
         const store = await fresh()
         const { epoch } = await store.load('k')
         const one = await store.append('k', epoch, { type: 'bad' }, 'call-9')
-        await store.commit('k', epoch, { snapshot: { before: true }, version: 0, cursor: one, results: [], dead: { seq: one, msg: { type: 'bad' }, callId: 'call-9', error: 'Error: one' } })
+        await store.commit('k', epoch, { snapshot: { before: true }, version: 0, cursor: one, wakeAt: 0, results: [], dead: { seq: one, msg: { type: 'bad' }, callId: 'call-9', error: 'Error: one' } })
         const two = await store.append('k', epoch, 'worse')
-        await store.commit('k', epoch, { snapshot: { before: true }, version: 0, cursor: two, results: [], dead: { seq: two, msg: 'worse', error: 'Error: two' } })
+        await store.commit('k', epoch, { snapshot: { before: true }, version: 0, cursor: two, wakeAt: 0, results: [], dead: { seq: two, msg: 'worse', error: 'Error: two' } })
         expect(await store.dead('k')).toStrictEqual([
           { seq: one, msg: { type: 'bad' }, callId: 'call-9', error: 'Error: one' },
           { seq: two, msg: 'worse', error: 'Error: two' },
@@ -261,7 +357,7 @@ export function storeConformance(
         expect(await fenced(store.append('k', old.epoch, 'stale'))).toBe(true)
         expect(await fenced(store.putStep('k', old.epoch, seq, 1, 'stale', 2, 100))).toBe(true)
         expect(await fenced(store.commit('k', old.epoch, {
-          snapshot: 'stale', version: 9, cursor: seq, results: [['c', 'stale']], dead: { seq, msg: 'kept', error: 'stale' },
+          snapshot: 'stale', version: 9, cursor: seq, wakeAt: 0, results: [['c', 'stale']], dead: { seq, msg: 'kept', error: 'stale' },
         }))).toBe(true)
 
         expect(await store.pending('k', 0)).toStrictEqual([{ seq, msg: 'kept' }])
@@ -283,9 +379,17 @@ export function storeConformance(
         expect((await store.load('k')).cursor).toBe(seq)
       })
 
-      it('refuses a write to a key that was never loaded', async () => {
+      it('refuses every write to a key that was never loaded, under any epoch, and changes nothing', async () => {
         const store = await fresh()
-        expect(await fenced(store.append('never', 1, 'm'))).toBe(true)
+        for (const epoch of [0, 1]) {
+          expect(await fenced(store.append('never', epoch, 'm', undefined, 100))).toBe(true)
+          expect(await fenced(store.putStep('never', epoch, 1, 0, 's', 1, 100))).toBe(true)
+          expect(await fenced(store.commit('never', epoch, { snapshot: 'x', version: 0, cursor: 1, results: [['c', 1]], wakeAt: 100 }))).toBe(true)
+        }
+        expect(await store.due(100, 100, 10)).toStrictEqual([])
+        expect(await store.result('never', 'c')).toBe(undefined)
+        expect({ ...(await store.load('never')), epoch: 0 }).toStrictEqual({ snapshot: undefined, version: 0, cursor: 0, epoch: 0 })
+        expect(await store.pending('never', 0)).toStrictEqual([])
       })
     })
 
@@ -351,8 +455,8 @@ export function storeConformance(
           const seq = await store.append(key, epoch, 'm')
           await store.putStep(key, epoch, seq, 0, 'nap:deadline', 100, 100)
           await store.commit(key, epoch, key === 'ok'
-            ? { snapshot: 1, version: 0, cursor: seq, results: [] }
-            : { snapshot: 1, version: 0, cursor: seq, results: [], dead: { seq, msg: 'm', error: 'x' } })
+            ? { snapshot: 1, version: 0, cursor: seq, wakeAt: 0, results: [] }
+            : { snapshot: 1, version: 0, cursor: seq, wakeAt: 0, results: [], dead: { seq, msg: 'm', error: 'x' } })
         }
         expect(await store.due(10_000, 10_000, 10)).toStrictEqual([])
       })
@@ -405,9 +509,9 @@ export function storeConformance(
       it('prune forgets answers committed before the cutoff and keeps the rest', async () => {
         const store = await fresh()
         const { epoch } = await store.load('k')
-        await store.commit('k', epoch, { snapshot: null, version: 0, cursor: 0, results: [['old', 1]] })
+        await store.commit('k', epoch, { snapshot: null, version: 0, cursor: 0, wakeAt: 0, results: [['old', 1]] })
         clock = 100
-        await store.commit('k', epoch, { snapshot: null, version: 0, cursor: 0, results: [['new', 2]] })
+        await store.commit('k', epoch, { snapshot: null, version: 0, cursor: 0, wakeAt: 0, results: [['new', 2]] })
         await store.prune(50)
         expect(await store.result('k', 'old')).toBe(undefined)
         expect(await store.result('k', 'new')).toBe(2)

@@ -306,7 +306,10 @@ is presumed abandoned. `putStep` replaces it with a deadline. `commit` moves it
 to `redeliverAfter` from the commit when messages remain behind the one it
 acknowledged, and clears it when none do. `due(now, until, limit)` returns the
 due keys, earliest first, and in the same operation moves each one's wake time
-to `until`. That is a lease. The scheduler's default lease is 30 seconds.
+to `until`. That is a lease. The scheduler's default lease is 30 seconds, and
+it must be positive and finite. A pass ends once a fetch brings no key the pass
+has not already woken, so a store whose lease does not hold cannot keep one
+pass going.
 
 - **A wake is at-least-once.** If the woken activation dies before it commits,
   the lease runs out and the key comes due again. A scheduler that was down
@@ -336,11 +339,27 @@ mid-message being fenced, and a message interrupted with no deadline resumed
 once it is overdue.
 
 **Eviction waits for work in flight.** A durable process holds `self.busy()`
-while a message is unacknowledged, and a registry does not evict a busy entry,
-idle or over its cap. It lets go while parked on a `sleep`, because the
-journaled deadline will wake it wherever it is: the order above is evicted
-during its hour-long sleep, not kept in memory for it. An explicit `evict()`
-still disposes at once; that is how work in flight is stopped.
+while a message is unacknowledged, and while a cast it has taken is still
+being journaled. A registry does not evict a busy entry, idle or over its
+cap. It lets go while parked on a `sleep`, because the journaled deadline will
+wake it wherever it is: the order above is evicted during its hour-long sleep,
+not kept in memory for it. An explicit `evict()` still disposes at once; that
+is how work in flight is stopped.
+
+A cast is durable once it is journaled, not before. If another activation
+claims the key while a cast's append is in flight (another host's lookup, or
+an explicit `evict()` followed by a new lookup), the append is refused with
+`Fenced` and the cast is not delivered: the old activation no longer owns the
+log, and it ends. Send a call with a `callId` where the sender must know the
+message landed; a retry under the same id is safe. `findings.test.ts`
+("evictionKeepsCasts") pins the idle-eviction case, and the model's
+`evictionKeepsCasts` checks it (`packages/durable/spec/README.md`).
+
+A replayed `sleep` whose deadline is still ahead writes that deadline back as
+the key's wake time. A failed attempt makes the key due at once, so its retry
+runs; once the retry parks on the sleep, the key is due at the deadline again,
+not woken every lease until then (`scheduler.test.ts`, "a failed attempt
+beside a sleep").
 
 ### Durable calls
 
@@ -537,18 +556,27 @@ and the scheduler know nothing about storage beyond them. An adapter is a plain
 object with no required base class or registration step.
 
 Three rules an adapter must honour. `commit` is one transaction: snapshot,
-version, cursor, answers, dead letter, and the new wake time (moved to
-`wakeAt` if messages remain past the cursor, cleared if none do) land together
-or not at all. `append` sets a wake time only on a key that has none. Every write carries the epoch `load` handed out
-and is refused with `Fenced` when it is stale. `due` reads due keys and leases
+version, cursor, answers, dead letter, and the new wake time (moved to the
+required `wakeAt` if messages remain past the cursor, cleared if none do) land
+together or not at all, and the log and step records up to the cursor go.
+`append` sets a wake time only on a key that has none. Every write carries the
+epoch `load` handed out and is refused with `Fenced` when it is stale, or when
+the key was never loaded. `putStep` at an index already recorded keeps the
+first record (what a replay reads) and still applies its wake time. `due` reads due keys and leases
 them in one operation, and `load` leaves the wake time alone, so an activation
 that dies before committing is woken again. The one retention rule is that answers outlive the message
 that produced them, so a real adapter keeps them for a window and then forgets
 them — `memoryStore().prune(before)` is that window by hand; a real adapter runs
 it as a TTL (`DELETE … WHERE committed_at < $1` on a schedule, or `EXPIRE`).
 
+Values are stored as JSON would store them. A read returns a copy, equal to
+`JSON.parse(JSON.stringify(value))` of what was written, so mutating a value
+after writing it, or after reading it, changes nothing stored. A value JSON
+cannot hold, such as a BigInt, rejects the write.
+
 The package ships only `memoryStore()`, which serves as the reference
-implementation and the target of crash-consistency tests. An adapter for a real
+implementation and the target of crash-consistency tests. It copies on write
+and on read, the way a serializing store does. An adapter for a real
 store belongs in the repo that owns that driver: `commit` as one transaction,
 `append` as one insert, `result` as a lookup in a keyed table with a TTL,
 `due` as an indexed select-and-update on the wake time.
@@ -569,8 +597,9 @@ import { storeConformance } from '@nonchalant/durable/conformance'
 storeConformance((now) => myStore(now), { describe, it, expect })
 ```
 
-It covers every method: epochs and fencing (a stale write changes nothing),
-commit atomicity, answers, dead letters, versions, `prune`, wake times and
+It covers every method: epochs and fencing (a stale write, or one to a key
+never loaded, changes nothing), values stored as JSON copies, first-wins step
+records, commit atomicity and trimming, answers, dead letters, versions, `prune`, wake times and
 `due` (two callers overlapping at staggered points get a due key once), and
 ordering. `memoryStore` runs it in
 `packages/durable/test/conformance.test.ts`, which also runs it against

@@ -19,7 +19,10 @@
 //   `recordStep` (an effect's run and its record are separate actions, so a
 //   crash can fall between them), `reply` for a call, and `askNext` (the handler
 //   asks for its next message: commit, then take). `userThrow` is the handler
-//   throwing; `crash` is the host dying. `sendCast` / `sendCall` are clients.
+//   throwing; `crash` is the host dying. `sendCast` / `sendCall` are clients;
+//   a cast is taken off the mailbox by `sendCast` and journaled by
+//   `appendCast`, so a registry's `evict` can fall between them (the appender
+//   of an evicted instance runs on as `orphanAppend`).
 // - M3: `tick` moves the clock; `due` is the store's lease-and-read in one
 //   operation followed by the scheduler's lookup on its own host.
 // - `step` is an `any` over all of them. Once `goQuiet` fires, the drain takes
@@ -94,7 +97,9 @@ module durable {
     waitingCall: bool,                   // the call's id is in the `waiting` map
     broken: bool,                        // an append was refused
     newest: bool,                        // the process iterates self.latest()
-    outcome: str,                        // "", "crashed", "fenced", "crashedFenced"
+    accepted: List[int],                 // casts taken off the mailbox, oldest first, not yet journaled
+    startedAt: int,                      // when the oldest one's append began: its wake is reckoned from then
+    outcome: str,                        // "", "crashed", "fenced", "crashedFenced", "evicted"
   }
 
   type Caller = { act: int, st: str, value: int }  // st: "unsent" | "waiting" | "answered" | "rejected"
@@ -105,6 +110,7 @@ module durable {
     tries: int,
     faults: int,
     loads: int,
+    orphans: List[(int, int)],           // (cast, epoch): appends an evicted instance's appender still runs
   }
 
   type Ghost = {
@@ -132,7 +138,7 @@ module durable {
   pure val noAct: Act = {
     live: false, id: 0, epoch: 0, cursor: 0, st: List(), before: List(), lo: 1, hi: 0, handling: 0,
     stage: "ended", idx: 0, recorded: Set(), inflight: false, replies: List(), skipped: Set(),
-    waitingCall: false, broken: false, newest: false, outcome: "",
+    waitingCall: false, broken: false, newest: false, accepted: List(), startedAt: 0, outcome: "",
   }
 
   action init = all {
@@ -143,7 +149,7 @@ module durable {
     acts' = HOSTS.mapBy(_ => noAct),
     world' = {
       sent: Set(), calls: TRIESET.mapBy(_ => { act: 0, st: "unsent", value: NONE }), tries: 0, faults: 0,
-      loads: 0,
+      loads: 0, orphans: List(),
     },
     ghost' = {
       runs: tuples(SEQS, IDX).mapBy(_ => 0), lost: tuples(SEQS, IDX).mapBy(_ => 0), recLog: Set(),
@@ -278,19 +284,36 @@ module durable {
 
   // ---------- clients ----------
 
+  /** The cast is taken off the mailbox and queued for the serialized appender: nothing is written yet. */
   action sendCast(h: str, m: int): bool = {
     val a = acts.get(h)
-    val j = journal(a, store, world.calls, m, now)
     all {
       a.live,
       not(world.sent.contains(m)),
       // a refused append leaves the activation broken; a broken one journals nothing more (the
       // code hands such casts back to the mailbox for a restart, which the model does not follow)
+      acts' = if (a.broken) acts
+        else acts.set(h, { ...a, accepted: a.accepted.append(m), startedAt: if (a.accepted.length() == 0) now else a.startedAt }),
+      world' = { ...world, sent: world.sent.union(Set(m)) },
+      store' = store, ghost' = ghost, now' = now,
+    }
+  }
+
+  pure def rest(l: List[int]): List[int] = if (l.length() > 0) l.slice(1, l.length()) else List()
+
+  /** The appender's turn for the oldest accepted cast: append and push, or break on a fence. */
+  action appendCast(h: str): bool = {
+    val a = acts.get(h)
+    val m = if (a.accepted.length() > 0) a.accepted[0] else 0
+    // the next one's append begins as this one lands
+    val a1 = { ...a, accepted: rest(a.accepted), startedAt: now }
+    val j = journal(a1, store, world.calls, m, a.startedAt)
+    all {
+      a.live, a.accepted.length() > 0,
       store' = if (a.broken) store else j.s,
-      acts' = if (a.broken) acts else acts.set(h, j.a),
-      world' = { ...world, sent: world.sent.union(Set(m)), calls: if (a.broken) world.calls else j.calls },
-      ghost' = ghost,
-      now' = now,
+      acts' = acts.set(h, if (a.broken) a1 else j.a),
+      world' = { ...world, calls: if (a.broken) world.calls else j.calls },
+      ghost' = ghost, now' = now,
     }
   }
 
@@ -302,6 +325,8 @@ module durable {
     all {
       a.live,
       world.tries < TRIES,
+      // a call taken behind casts waits its turn at the appender; the model sends it only when none wait
+      a.accepted.length() == 0,
       if (a.broken or a.waitingCall) all {
         // broken: never journaled, never answered until the activation ends; in flight: attaches
         store' = store, acts' = acts, world' = { ...world, tries: k, calls: waiting },
@@ -472,6 +497,41 @@ module durable {
     }
   }
 
+  // ---------- eviction ----------
+
+  /** The durable hold: a message queued or in flight, or a cast taken and not yet journaled. */
+  pure def holding(a: Act): bool =
+    not(empty(a)) or a.stage == "handling" or (a.accepted.length() > 0 and not(a.broken) and not(bug("evictMidAppend")))
+
+  /** What a registry will not evict: the durable hold, or a call core has not answered. */
+  def busy(a: Act): bool =
+    holding(a) or TRIESET.exists(k => world.calls.get(k).st == "waiting" and world.calls.get(k).act == a.id)
+
+  /** A registry evicts an idle entry: the instance is disposed, and its appender runs on with what it took. */
+  action evict(h: str): bool = {
+    val a = acts.get(h)
+    val taken = if (a.broken) List() else a.accepted.foldl(List(), (l, m) => l.append((m, a.epoch)))
+    all {
+      a.live, not(busy(a)),
+      acts' = acts.set(h, { ...ended(a, "evicted"), accepted: List() }),
+      world' = { ...world, orphans: world.orphans.concat(taken) },
+      store' = store, ghost' = ghost, now' = now,
+    }
+  }
+
+  /** An evicted instance's append: it lands if no later load claimed the key, and the cast is lost if one did. */
+  action orphanAppend: bool = {
+    val o = if (world.orphans.length() > 0) world.orphans[0] else (0, NONE)
+    val lands = o._2 == store.epoch
+    all {
+      world.orphans.length() > 0,
+      store' = if (lands) appendTo(store, o._1, now) else store,
+      world' = { ...world, orphans: world.orphans.slice(1, world.orphans.length()) },
+      ghost' = if (lands) ghost else { ...ghost, flags: ghost.flags.union(Set("castLost")) },
+      acts' = acts, now' = now,
+    }
+  }
+
   // ---------- M3: time and schedulers ----------
 
   action tick: bool = all {
@@ -504,6 +564,7 @@ module durable {
 
   // ---------- the drain: no more faults, fixed priority ----------
 
+  pure def canAppend(a: Act): bool = a.live and a.accepted.length() > 0
   pure def canRecall(a: Act): bool = handlingStep(a) and a.idx < STEPS and a.recorded.contains(a.idx)
   pure def canRun(a: Act): bool = handlingStep(a) and a.idx < STEPS and not(a.recorded.contains(a.idx))
   pure def canRecord(a: Act): bool = a.live and a.inflight
@@ -511,7 +572,7 @@ module durable {
   def canNext(a: Act): bool = handlingStep(a) and a.idx == STEPS and (isCall(store, a.handling) implies a.replies.length() >= 1)
   def canLocal(h: str): bool = {
     val a = acts.get(h)
-    canRecall(a) or canRun(a) or canRecord(a) or canReply(a) or canNext(a)
+    canAppend(a) or canRecall(a) or canRun(a) or canRecord(a) or canReply(a) or canNext(a)
   }
 
   action goQuiet: bool = all {
@@ -533,11 +594,13 @@ module durable {
         nondet sch = Set(drainSch).oneOf()
         nondet newest = Set(false).oneOf()
         val a = acts.get(h)
-        if (canRecall(a)) all { recallStep(h), drainFor' = drainFor + 1 }
+        if (canAppend(a)) all { appendCast(h), drainFor' = drainFor + 1 }
+        else if (canRecall(a)) all { recallStep(h), drainFor' = drainFor + 1 }
         else if (canRun(a)) all { runEffect(h), drainFor' = drainFor + 1 }
         else if (canRecord(a)) all { recordStep(h), drainFor' = drainFor + 1 }
         else if (canReply(a)) all { reply(h), drainFor' = drainFor + 1 }
         else if (canNext(a)) all { askNext(h), drainFor' = drainFor + 1 }
+        else if (world.orphans.length() > 0) all { orphanAppend, drainFor' = drainFor + 1 }
         else if (store.wake != NONE and store.wake <= now) all { due(sch, newest), drainFor' = drainFor + 1 }
         else all { tick, drainFor' = drainFor + 1 }
       },
@@ -553,6 +616,7 @@ module durable {
   action faulty: bool = any {
       { nondet h = HOSTS.oneOf() nondet newest = Set(true, false).oneOf() load(h, newest) },
       { nondet h = HOSTS.oneOf() nondet m = CASTS.oneOf() sendCast(h, m) },
+      { nondet h = HOSTS.oneOf() appendCast(h) },
       { nondet h = HOSTS.oneOf() sendCall(h) },
       { nondet h = HOSTS.oneOf() recallStep(h) },
       { nondet h = HOSTS.oneOf() runEffect(h) },
@@ -561,6 +625,8 @@ module durable {
       { nondet h = HOSTS.oneOf() askNext(h) },
       { nondet h = HOSTS.oneOf() userThrow(h) },
       { nondet h = HOSTS.oneOf() crash(h) },
+      { nondet h = HOSTS.oneOf() evict(h) },
+      orphanAppend,
       tick,
       { nondet sch = SCHEDULERS.oneOf() nondet newest = Set(true, false).oneOf() due(sch, newest) },
     }
@@ -634,6 +700,9 @@ module durable {
     (a.live and a.stage == "handling" and a.epoch == store.epoch) implies a.skipped.forall(q => not(started(store, q)))
   })
 
+  /** A cast an evicted instance had taken is journaled, never refused by the load that followed the eviction. */
+  val evictionKeepsCasts = not(ghost.flags.contains("castLost"))
+
   /** At most one journaled copy of the call is unacknowledged. */
   val oneCallInFlight = between(store.cursor + 1, store.appended).filter(q => isCall(store, q)).size() <= 1
 
@@ -660,7 +729,7 @@ module durable {
   val safety = recordedOnce and effectRunsBounded and recordedNeverRerun and staleRunsAtMostOne and cursorMonotonic
     and cursorBounded and staleEpochInert and answerStable and replyAfterCommit and noStrandedWork
     and deadLetterBound and ackedXorDead and deadKeepsCommitted and noIdleWaiter and fencedEnds and oneCallInFlight
-    and startedNeverSkipped
+    and startedNeverSkipped and evictionKeepsCasts
     and oneWakePerLease and redeliveryFenced
 
   val all_ = safety and eventuallyAcknowledged and eventuallyWoken

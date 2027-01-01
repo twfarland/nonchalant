@@ -32,6 +32,7 @@ Safety, every state (`safety`):
 | `noIdleWaiter` | an activation waiting with nothing queued holds no caller |
 | `fencedEnds` | an activation refused with `Fenced` ends; it does not crash into a restart |
 | `oneCallInFlight` | at most one unacknowledged copy of a call |
+| `evictionKeepsCasts` | a cast an evicted instance had taken and not yet journaled is never refused by the load after the eviction |
 | `startedNeverSkipped` | `latest()` never passes over a message an earlier activation started |
 | `oneWakePerLease`, `redeliveryFenced` | `due` never hands out a leased key; a wake that meets a live activation fences it, and nothing commits twice |
 
@@ -76,6 +77,15 @@ npx -y pnpm@10.33.0 quint run --main=buggyLatestStrands --step=faultyStep --inva
   the attempt record it then wrote was refused. The `Fenced` escaped as a crash,
   so `restart: 'on-crash'` reloaded and claimed the key back from its owner.
 
+- `buggyEvictMidAppend` (`evictionKeepsCasts`): a cast is taken off the
+  mailbox (`sendCast`) and journaled later (`appendCast`). The durable hold
+  counted only journaled messages, so a registry evicted the instance between
+  the two; the next lookup loaded the key, raising its epoch, and the evicted
+  instance's append (`orphanAppend`) was refused with `Fenced` and dropped. The
+  cast was lost with nothing told. Now the hold covers every message taken and
+  not yet journaled. Found by review, then modelled; `evict` in the fixed model
+  checks, on every replayed trace, that the code holds nothing when it is evicted.
+
 - `buggyLatestSkipsStarted` (`startedNeverSkipped`): found by M2's
   `eventuallyNotified`. A host died after a message's first step, and the next
   activation read `self.latest()`, which passed over the half-done message to
@@ -91,13 +101,15 @@ regression test in `test/findings.test.ts`.
 
 ## Traces drive the code
 
-`traces/` holds 90 short traces (55 from M1, and 35 `tx-` traces from M2) from `quint run --mbt` at fixed seeds. They are
+`traces/` holds 105 short traces (64 from M1, and 41 `tx-` traces from M2) from `quint run --mbt` at fixed seeds. They are
 committed, so `pnpm test` needs neither Quint nor Java. `test/model.test.ts`
 replays each one through the real `durable()` over `memoryStore`:
 
-- `load` spawns an activation on a host, and `crash` disposes it.
+- `load` spawns an activation on a host, and `crash` and `evict` dispose it.
 - A store wrapper holds each effect's record between `runEffect` and
-  `recordStep`.
+  `recordStep`, and each cast's append between `sendCast` and `appendCast`.
+- Each activation's `self.busy()` holds are counted and compared with the
+  model's durable hold, and an `evict` asserts the code holds nothing.
 - The process under test waits at a gate before each step and after its last.
   That is how `recallStep`, `reply`, `askNext` and `userThrow` are delivered.
 - `due` is a real `scheduler().tick()`.

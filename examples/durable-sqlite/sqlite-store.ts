@@ -134,8 +134,10 @@ export function sqliteStore(db: DatabaseSync, now: () => number = Date.now): Sql
 
     pending: (key, cursor) => read(() => q.pending.all(key, cursor).map(logged)),
 
+    // the first record at an index stands, as a replay reads it; the wake still moves
     putStep: (key, epoch, seq, index, name, result, wakeAt) => owned(key, epoch, () => {
-      q.putStep.run(key, seq, index, name, JSON.stringify(result))
+      const stored = JSON.stringify(result)
+      if (q.stepAt.get(key, seq, index) === undefined) q.putStep.run(key, seq, index, name, stored)
       if (wakeAt !== undefined) q.wake.run(wakeAt, key)
     }),
 
@@ -158,7 +160,7 @@ export function sqliteStore(db: DatabaseSync, now: () => number = Date.now): Sql
 
     commit: (key, epoch, c) => owned(key, epoch, () => {
       const remaining = Number((q.remaining.get(key, c.cursor) as Row)['any']) === 1
-      const wake = remaining && c.wakeAt !== undefined ? c.wakeAt : null
+      const wake = remaining ? c.wakeAt : null
       q.commit.run(c.snapshot === undefined ? null : JSON.stringify(c.snapshot), c.version, c.cursor, wake, key)
       const at = now()
       for (const [callId, answer] of c.results) q.answer.run(key, callId, JSON.stringify(answer), at)

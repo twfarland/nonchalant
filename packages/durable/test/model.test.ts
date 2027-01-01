@@ -6,9 +6,12 @@
 // caller's outcome; and how many times each effect ran.
 //
 // The model's actions map onto the code one to one. A host is a slot holding
-// one spawned activation; `crash` disposes it. The store wrapper holds each
-// effect's record between `runEffect` (fn ran) and `recordStep` (the write
-// goes on), so a crash can land between them. The process under test waits at
+// one spawned activation; `crash` and `evict` dispose it. The store wrapper
+// holds each effect's record between `runEffect` (fn ran) and `recordStep`
+// (the write goes on), so a crash can land between them, and each cast's
+// append between `sendCast` and `appendCast`, so an eviction can. Each
+// activation's `self.busy()` holds are counted, and compared with the
+// model's durable hold: a registry evicts only what holds nothing. The process under test waits at
 // a gate before each step and after its last, so the trace decides when it
 // steps, replies, asks for its next message, or throws.
 //
@@ -44,7 +47,7 @@ const hostOf = (sch: string): Host => (sch === 's1' ? 'h1' : 'h2')
 // ---------- the trace format (spec/traces.ts) ----------
 
 type ModelStore = { epoch: number; appended: number; cursor: number; snapshot: number[]; msgs: number[]; steps: number[][]; answer: number; dead: number[]; wake: number }
-type ModelAct = { live: boolean; id: number; epoch: number; handling: number; stage: string; idx: number; inflight: boolean; replies: number[]; outcome: string; newest: boolean; broken: boolean }
+type ModelAct = { live: boolean; id: number; epoch: number; handling: number; stage: string; idx: number; inflight: boolean; replies: number[]; outcome: string; newest: boolean; broken: boolean; accepted: number; queued: boolean }
 type ModelCall = { act: number; st: string; value: number }
 type ModelTx = { writes: number[][]; journaled: number[][]; answered: number[] }
 type State = { store: ModelStore; h1: ModelAct; h2: ModelAct; calls: ModelCall[]; runs: number[][]; now: number; drainFor: number; tx?: ModelTx }
@@ -128,6 +131,9 @@ interface Faulty extends TransactionalStore<MemoryTx> {
   /** An effect record is waiting for `recordStep`, under this epoch. */
   holding(epoch: number): boolean
   release(epoch: number): void
+  /** A cast's append is waiting for `appendCast`, under this epoch. */
+  appending(epoch: number): boolean
+  releaseAppend(epoch: number): void
   /** The host died: its held record fails, and any later write under its epoch is counted. */
   kill(epoch: number): void
   zombies(): number
@@ -136,6 +142,7 @@ interface Faulty extends TransactionalStore<MemoryTx> {
 /** Each local step's transaction also bumps its message's row in 'writes', and reports the run. */
 function faulty(inner: MemoryTxStore, ranLocal: (key: string) => void): Faulty {
   const held = new Map<number, { go: () => void; fail: (e: unknown) => void }>()
+  const appends = new Map<number, { go: () => void; fail: (e: unknown) => void }>()
   const dead = new Set<number>()
   let zombies = 0
   const seen: Faulty['seen'] = { epoch: 0, appended: 0, cursor: 0, snapshot: undefined }
@@ -152,10 +159,18 @@ function faulty(inner: MemoryTxStore, ranLocal: (key: string) => void): Faulty {
       held.delete(epoch)
       h?.go()
     },
+    appending: (epoch) => appends.has(epoch),
+    releaseAppend: (epoch) => {
+      const h = appends.get(epoch)
+      appends.delete(epoch)
+      h?.go()
+    },
     kill: (epoch) => {
       dead.add(epoch)
       held.get(epoch)?.fail(new Error('host died'))
       held.delete(epoch)
+      appends.get(epoch)?.fail(new Error('host died'))
+      appends.delete(epoch)
     },
     zombies: () => zombies,
     load: async (key) => {
@@ -165,6 +180,8 @@ function faulty(inner: MemoryTxStore, ranLocal: (key: string) => void): Faulty {
     },
     append: async (key, epoch, msg, callId, wakeAt) => {
       guard(epoch)
+      // the appender is serialized, so one cast at a time waits here per activation
+      if (callId === undefined) await new Promise<void>((go, fail) => appends.set(epoch, { go, fail }))
       const seq = await inner.append(key, epoch, msg, callId, wakeAt)
       seen.appended = seq
       return seq
@@ -198,7 +215,7 @@ function faulty(inner: MemoryTxStore, ranLocal: (key: string) => void): Faulty {
 
 // ---------- one trace ----------
 
-type Ended = 'crashed' | 'fenced' | 'crashedFenced'
+type Ended = 'crashed' | 'fenced' | 'crashedFenced' | 'evicted'
 
 const receiver: DurableProc<number, Note, void> = async function* (self, _args, d) {
   let n = d.restored ?? 0
@@ -234,11 +251,28 @@ async function replay(rows: Row[], where: string, withTx: boolean): Promise<void
   const rcv = withTx ? receiving() : undefined
   const run = durable(proc(gates, ran, rcv?.rx), { store, key: () => KEY, now: () => clock, maxAttempts: MAX_ATTEMPTS, redeliverAfter: R })
   const ended = new Map<number, Ended>()
+  const holds = new Map<number, number>()
 
   // an activation that ends records how: returning is a fence, throwing a crash
   const hosted: Proc<number[], Msg, Args> = async function* (self, args) {
+    const counted = {
+      ...self,
+      busy: (): Disposable => {
+        const hold = self.busy()
+        holds.set(args.id, (holds.get(args.id) ?? 0) + 1)
+        let released = false
+        return {
+          [Symbol.dispose]: () => {
+            if (released) return
+            released = true
+            holds.set(args.id, holds.get(args.id)! - 1)
+            hold[Symbol.dispose]()
+          },
+        }
+      },
+    }
     try {
-      yield* run(self, args)
+      yield* run(counted, args)
       if (!ended.has(args.id)) ended.set(args.id, 'fenced')
     } catch (e) {
       if (!ended.has(args.id)) ended.set(args.id, e instanceof Fenced ? 'crashedFenced' : 'crashed')
@@ -297,6 +331,9 @@ async function replay(rows: Row[], where: string, withTx: boolean): Promise<void
       case 'sendCast':
         slots[h]!.p.cast({ type: 'cast', m: row.p['m'] as number })
         break
+      case 'appendCast':
+        store.releaseAppend(act(h).epoch)
+        break
       case 'sendCall': {
         const k = callers.length
         callers.push({ act: expected.calls[k]!.act, st: 'waiting', value: NONE })
@@ -330,6 +367,11 @@ async function replay(rows: Row[], where: string, withTx: boolean): Promise<void
       case 'crash':
         ended.set(slots[h]!.id, 'crashed')
         store.kill(act(h).epoch)
+        slots[h]!.p[Symbol.dispose]()
+        break
+      case 'evict':
+        expect(holds.get(slots[h]!.id) ?? 0, `${at}: evicted while holding`).toBe(0)
+        ended.set(slots[h]!.id, 'evicted')
         slots[h]!.p[Symbol.dispose]()
         break
       case 'tick':
@@ -393,6 +435,8 @@ async function replay(rows: Row[], where: string, withTx: boolean): Promise<void
         // where a live activation is: holding an effect's record, at a gate inside a message, or waiting for one
         stage: !live(h) ? 'ended' : store.holding(a.epoch) || gates.get(slot!.id)!.open ? 'handling' : 'waiting',
         inflight: live(h) && store.holding(a.epoch),
+        appending: live(h) && store.appending(a.epoch),
+        holds: live(h) && (holds.get(slot!.id) ?? 0) > 0,
         took: live(h) && a.stage === 'handling' ? gates.get(slot!.id)!.took : undefined,
       }
       expect(observed, `${at}: ${h}`).toStrictEqual({
@@ -400,6 +444,8 @@ async function replay(rows: Row[], where: string, withTx: boolean): Promise<void
         outcome: a.outcome,
         stage: a.stage,
         inflight: a.inflight,
+        appending: a.live && a.accepted > 0 && !a.broken,
+        holds: a.live && (a.queued || a.stage === 'handling' || (a.accepted > 0 && !a.broken)),
         took: a.live && a.stage === 'handling' ? m.msgs[a.handling - 1] : undefined,
       })
     }

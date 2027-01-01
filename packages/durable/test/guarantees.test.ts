@@ -147,7 +147,7 @@ describe('two activations of one key', () => {
     await store.load('k')
     await expect(store.append('k', epoch, 1)).rejects.toBeInstanceOf(Fenced)
     await expect(store.putStep('k', epoch, 1, 0, 'x', 1)).rejects.toBeInstanceOf(Fenced)
-    await expect(store.commit('k', epoch, { snapshot: 1, version: 0, cursor: 1, results: [] })).rejects.toBeInstanceOf(Fenced)
+    await expect(store.commit('k', epoch, { snapshot: 1, version: 0, cursor: 1, wakeAt: 0, results: [] })).rejects.toBeInstanceOf(Fenced)
     expect(await store.load('k')).toStrictEqual({ snapshot: undefined, version: 0, cursor: 0, epoch: 3 })
   })
 })
@@ -391,9 +391,9 @@ describe('memoryStore', () => {
     let clock = 0
     const store = memoryStore(() => clock)
     const { epoch } = await store.load('k')
-    await store.commit('k', epoch, { snapshot: null, version: 0, cursor: 0, results: [['old', 1]] })
+    await store.commit('k', epoch, { snapshot: null, version: 0, cursor: 0, wakeAt: 0, results: [['old', 1]] })
     clock = 100
-    await store.commit('k', epoch, { snapshot: null, version: 0, cursor: 0, results: [['new', 2]] })
+    await store.commit('k', epoch, { snapshot: null, version: 0, cursor: 0, wakeAt: 0, results: [['new', 2]] })
     store.prune(50)
     expect(await store.result('k', 'old')).toBeUndefined()
     expect(await store.result('k', 'new')).toBe(2)

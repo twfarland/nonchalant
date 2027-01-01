@@ -2,8 +2,8 @@
 // the real wrapper. The model invariant each one broke is named in its
 // describe; spec/README.md has the traces in words.
 
-import { describe, it, expect } from 'vitest'
-import { spawn } from '@nonchalant/core'
+import { describe, it, expect, vi } from 'vitest'
+import { define, registry, spawn } from '@nonchalant/core'
 import type { Call, Cast } from '@nonchalant/core'
 import { durable, memoryStore, type DurableProc, type Store } from '../src/index.ts'
 import { settle } from './rig.ts'
@@ -302,5 +302,51 @@ describe('no lost casts: an append the store refuses', () => {
     expect(p.error).toBeUndefined()
     expect(p()).toEqual([1, 2, 3])
     expect((await store.load('k')).snapshot).toEqual([1, 2, 3])
+  })
+})
+
+describe('evictionKeepsCasts: a registry evicting an instance whose append is in flight', () => {
+  type Add = Cast<{ type: 'add'; n: number }>
+  const sum: DurableProc<number[], Add, void> = async function* (self, _args, d) {
+    let seen = d.restored ?? []
+    yield seen
+    for await (const msg of self) {
+      seen = [...seen, msg.n]
+      yield seen
+    }
+  }
+
+  it('keeps the instance until the cast is journaled, so the next lookup applies it', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      const inner = memoryStore()
+      let open = (): void => {}
+      const gate = new Promise<void>((resolve) => (open = resolve))
+      let loads = 0
+      const store: Store = {
+        ...inner,
+        load: (key) => (loads++, inner.load(key)),
+        append: async (...a) => (await gate, inner.append(...a)),
+      }
+      const reg = registry({ sum: define(durable(sum, { store, key: (): string => 'k' }), { evict: 100 }) })
+      const first = reg.lookup('sum')
+      await settle()
+      first.cast({ type: 'add', n: 1 })
+      await settle()
+      vi.advanceTimersByTime(150) // past the idle window, with the append still waiting on the store
+      await settle()
+      const again = reg.lookup('sum')
+      await settle()
+      open()
+      await settle()
+
+      expect(again).toBe(first)
+      expect(loads).toBe(1)
+      expect(again()).toStrictEqual([1])
+      expect((await inner.load('k')).snapshot).toStrictEqual([1])
+      first[Symbol.dispose]()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })

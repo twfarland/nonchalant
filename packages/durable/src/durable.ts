@@ -153,13 +153,16 @@ export function durable<T extends Json, In extends Json | DurableCall, Args>(
     const replayed = new Set<number>() // seqs that were pending at load, until latest() has checked them
     let wake = (): void => {}
 
-    // Busy while a message is unacknowledged: a registry must not evict work
-    // in flight. Not while parked on a sleep, whose journaled deadline wakes
-    // the key wherever it is, so a sleeping process may leave memory.
+    // Busy while a message is unacknowledged, or taken and not yet journaled:
+    // a registry must not evict work in flight, and an eviction before the
+    // append lands lets the next activation's load fence it, losing the cast.
+    // Not while parked on a sleep, whose journaled deadline wakes the key
+    // wherever it is, so a sleeping process may leave memory.
     let hold: Disposable | undefined
     let sleeping = false
+    let unjournaled = 0 // messages taken off the mailbox whose append has not settled
     const holdWhileWorking = (): void => {
-      const working = !sleeping && !self.signal.aborted && (inbox.length > 0 || handling > cursor)
+      const working = !self.signal.aborted && (unjournaled > 0 || (!sleeping && (inbox.length > 0 || handling > cursor)))
       if (working && hold === undefined) hold = self.busy()
       else if (!working && hold !== undefined) {
         hold[Symbol.dispose]()
@@ -253,6 +256,8 @@ export function durable<T extends Json, In extends Json | DurableCall, Args>(
       for (const msg of held.splice(0)) self.cast(msg)
     }, { once: true })
     const journal = (msg: In): void => {
+      unjournaled++
+      holdWhileWorking()
       appending = appending.then(async () => {
         if (broken) return keep(msg)
         try {
@@ -274,9 +279,14 @@ export function durable<T extends Json, In extends Json | DurableCall, Args>(
           push({ seq: await store.append(key, epoch, plain, callId, now() + redeliverAfter), msg: plain, callId })
         } catch (e) {
           broken = true
+          // Fenced: the key is another activation's, and this cast was never
+          // written down, so it is not delivered (docs/server.md)
           if (e instanceof Fenced) superseded = true
           else keep(msg)
           fail(e)
+        } finally {
+          unjournaled--
+          holdWhileWorking()
         }
       })
     }
@@ -352,7 +362,12 @@ export function durable<T extends Json, In extends Json | DurableCall, Args>(
       const seq = handling
       const index = stepIndex++
       const done = recall(recorded, index, name, key, seq)
-      if (done !== undefined) return done.result as R
+      if (done !== undefined) {
+        // a failed attempt since moved the wake to "at once": a deadline still
+        // ahead puts it back, or the key is woken every lease until then
+        if (wakes && (done.result as number) > now()) await write(store.putStep(key, epoch, seq, index, name, done.result, done.result as number))
+        return done.result as R
+      }
       self.signal.throwIfAborted() // disposed: the next activation runs it, not this one
       const result = await fn(`${key}#${seq}#${index}`)
       await write(store.putStep(key, epoch, seq, index, name, result, wakes && (result as number)))

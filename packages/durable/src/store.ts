@@ -9,6 +9,10 @@
 // right now, the answers it has already given to calls, the messages it
 // gave up on, and the time it next needs waking, if any.
 //
+// Values are stored as JSON would store them: what a read returns is a copy
+// of what was written, as `JSON.parse(JSON.stringify(value))` would give, and
+// a value JSON cannot hold (a BigInt, a cycle) rejects the write.
+//
 // Three rules an adapter must honour:
 //
 // - `commit` is one transaction: snapshot, version, cursor, answers, and dead
@@ -17,8 +21,9 @@
 //   handled and answered" from "this message must be handled again".
 // - Every write is conditional on the epoch `load` handed out. `load` claims
 //   the key by raising its epoch; a write carrying an older one must change
-//   nothing and reject with `Fenced`. That is what keeps two hosts that both
-//   think they own a key from interleaving one log.
+//   nothing and reject with `Fenced`, and so must any write to a key never
+//   loaded. That is what keeps two hosts that both think they own a key from
+//   interleaving one log.
 // - A key with unacknowledged messages always has a wake time, so work in
 //   flight is never stranded. `append` sets one when the key has none;
 //   `putStep` replaces it when given one; `commit` moves it to the commit's
@@ -63,14 +68,14 @@ export interface DeadLetter extends Logged {
 export interface Commit {
   snapshot: Json | undefined
   version: number
-  /** The message acknowledged; its steps and everything before it in the log may go. */
+  /** The message acknowledged; its steps, and everything up to it in the log and the step table, are deleted. */
   cursor: number
   /** Answers given while handling it, as [callId, answer]. */
   results: [string, Json][]
   /** Set when the message at `cursor` is being dead-lettered rather than acknowledged. */
   dead?: DeadLetter
-  /** When messages remain past `cursor`, the key becomes due at this time; with none left, its wake is cleared. */
-  wakeAt?: number
+  /** When messages remain past `cursor`, the key becomes due at this time; with none left, its wake is cleared. Required, so no commit can leave work without a wake. */
+  wakeAt: number
 }
 
 /** A write refused because a later `load` of the same key has claimed it. */
@@ -94,7 +99,10 @@ export interface Store {
   /**
    * Record one completed effect (or failed attempt) of the message at `seq`.
    * With `wakeAt`, the key also becomes due at that time, replacing any wake
-   * it had; without, its wake is left as it was.
+   * it had; without, its wake is left as it was. A record at an index already
+   * recorded for that message is ignored — the first stands, as a replay
+   * reads it — and its `wakeAt` still applies: that is how a replayed sleep
+   * puts its deadline back.
    */
   putStep(key: string, epoch: number, seq: number, index: number, name: string, result: Json, wakeAt?: number): Promise<void>
   /** Effects and failed attempts already recorded for that message. */

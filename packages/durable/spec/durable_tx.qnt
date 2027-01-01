@@ -127,6 +127,7 @@ module durable_tx {
   action faultyTx: bool = any {
     { nondet h = HOSTS.oneOf() nondet newest = Set(true, false).oneOf() all { load(h, newest), tx' = tx } },
     { nondet h = HOSTS.oneOf() nondet m = CASTS.oneOf() all { sendCast(h, m), tx' = tx } },
+    { nondet h = HOSTS.oneOf() all { appendCast(h), tx' = tx } },
     { nondet h = HOSTS.oneOf() all { sendCall(h), tx' = tx } },
     { nondet h = HOSTS.oneOf() all { recallStep(h), tx' = tx } },
     { nondet h = HOSTS.oneOf() stepTx(h) },
@@ -137,6 +138,8 @@ module durable_tx {
     { nondet h = HOSTS.oneOf() txThrow(h) },
     { nondet h = HOSTS.oneOf() all { userThrow(h), tx' = tx } },
     { nondet h = HOSTS.oneOf() all { crash(h), tx' = tx } },
+    { nondet h = HOSTS.oneOf() all { evict(h), tx' = tx } },
+    all { orphanAppend, tx' = tx },
     all { tick, tx' = tx },
     { nondet sch = SCHEDULERS.oneOf() nondet newest = Set(true, false).oneOf() all { due(sch, newest), tx' = tx } },
   }
@@ -152,12 +155,14 @@ module durable_tx {
         nondet sch = Set(drainSch).oneOf()
         nondet newest = Set(false).oneOf()
         val a = acts.get(h)
-        if (canRecall(a)) all { recallStep(h), tx' = tx, drainFor' = drainFor + 1 }
+        if (canAppend(a)) all { appendCast(h), tx' = tx, drainFor' = drainFor + 1 }
+        else if (canRecall(a)) all { recallStep(h), tx' = tx, drainFor' = drainFor + 1 }
         else if (canTx(a)) all { stepTx(h), drainFor' = drainFor + 1 }
         else if (canRun(a)) all { runEffectTx(h), drainFor' = drainFor + 1 }
         else if (canRecord(a)) all { recordStep(h), tx' = tx, drainFor' = drainFor + 1 }
         else if (canReply(a)) all { reply(h), tx' = tx, drainFor' = drainFor + 1 }
         else if (canNext(a)) all { askNext(h), tx' = tx, drainFor' = drainFor + 1 }
+        else if (world.orphans.length() > 0) all { orphanAppend, tx' = tx, drainFor' = drainFor + 1 }
         else if (store.wake != NONE and store.wake <= now) all { due(sch, newest), tx' = tx, drainFor' = drainFor + 1 }
         else all { tick, tx' = tx, drainFor' = drainFor + 1 }
       },

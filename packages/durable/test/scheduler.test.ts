@@ -105,6 +105,26 @@ describe('scheduler', () => {
     reg.evict('nap')
   })
 
+  it('refuses a lease that is not a positive finite duration', () => {
+    const store = memoryStore(() => clock)
+    for (const lease of [0, -1, Number.NaN, Number.POSITIVE_INFINITY])
+      expect(() => scheduler({ store, wake: () => {}, lease }), String(lease)).toThrow('nonchalant/durable: scheduler lease must be a positive finite duration')
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('ends a pass when a fetch hands back only keys it already woke', async () => {
+    let fetches = 0
+    const stuck: Store = { ...memoryStore(() => clock), due: async () => (fetches++, ['a']) } // a store that never leases
+    const woken: string[] = []
+    const sch = scheduler({ store: stuck, wake: (id) => void woken.push(id), limit: 1, interval: 1e9, now: () => clock })
+    await settle()
+    expect(woken).toStrictEqual(['a'])
+    expect(fetches).toBe(2)
+    expect(await sch.tick()).toStrictEqual(['a'])
+    expect(fetches).toBe(4)
+    sch[Symbol.dispose]()
+  })
+
   it('stops passing once disposed', async () => {
     const store = memoryStore(() => clock)
     const reg = host(store)
@@ -263,6 +283,50 @@ describe('work in flight', () => {
     expect(woken).toStrictEqual(['w1'])
     sch[Symbol.dispose]()
     reg.evict('work')
+  })
+
+  it('a failed attempt beside a sleep leaves the key due at the sleep’s deadline once the retry parks on it', async () => {
+    const store = memoryStore(() => clock)
+    let attempts = 0
+    const racing: DurableProc<Nap, Msg, { id: string }> = async function* (self, _args, d) {
+      let s = d.restored ?? { woke: 0 }
+      yield s
+      for await (const msg of self) {
+        switch (msg.type) {
+          case 'nap':
+            attempts++
+            await Promise.all([
+              d.sleep('cooldown', 1000),
+              d.step('fetch', () => {
+                if (attempts === 1) throw new Error('flaky')
+                return 0
+              }),
+            ])
+            s = { woke: s.woke + 1 }
+            break
+        }
+        yield s
+      }
+    }
+    const reg = registry({ nap: define(durable(racing, { store, key: (a: { id: string }) => a.id, now: () => clock, maxAttempts: 3 }), { evict: 300 }) })
+    reg.lookup('nap', { id: 'r' }).cast({ type: 'nap' })
+    await settle()
+    expect(attempts).toBe(1)
+    expect(store.wake('r')).toBe(0) // the failed attempt is due at once
+
+    const woken: number[] = []
+    const sch = scheduler({ store, wake: (id) => (woken.push(clock), reg.lookup('nap', { id })), interval: 100, now: () => clock })
+    await settle()
+    expect(woken).toStrictEqual([0])
+    expect(attempts).toBe(2)
+    expect(store.wake('r')).toBe(1000) // the retry, parked on the replayed sleep, puts its deadline back
+
+    await advance(1000) // evicted while asleep at 300; woken at the deadline, not at the end of the lease
+    expect(woken).toStrictEqual([0, 1000])
+    expect(await store.load('r')).toMatchObject({ snapshot: { woke: 1 }, cursor: 1 })
+    expect(store.wake('r')).toBe(undefined)
+    sch[Symbol.dispose]()
+    reg.evict('nap')
   })
 
   it('messages journaled behind one that was interrupted are redelivered with it', async () => {
