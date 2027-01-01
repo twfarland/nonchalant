@@ -273,6 +273,233 @@ describe('attribute-level injection', () => {
   })
 })
 
+describe('attribute names in any case', () => {
+  it('an upper-case on* string is refused like a lower-case one', () => {
+    const warns = lints()
+    const root = container()
+    const adds = spyMethod(eventTargetProto(), 'addEventListener')
+    // @ts-expect-error the types refuse upper-case handlers too; this is the untyped-caller path
+    mount(root, h('div', { ONCLICK: 'window.__pwned = true', OnMouseOver: 'x()' }))
+    const el = root.querySelector('div')!
+    expect([...el.attributes].map((x) => x.name)).toEqual([])
+    expect(adds).toEqual([])
+    el.click()
+    expect((window as unknown as Record<string, unknown>)['__pwned']).toBeUndefined()
+    expect(warns().filter((w) => w.includes('must be a function'))).toHaveLength(2)
+  })
+
+  it('an upper-case URL attribute still drops a javascript: URL', () => {
+    lints()
+    const root = container()
+    // @ts-expect-error the types refuse upper-case names too; this is the untyped-caller path
+    mount(root, div({}, h('a', { HREF: 'javascript:alert(1)' }), h('img', { Src: 'javascript:alert(1)' })))
+    expect(root.querySelector('a')!.attributes.length).toBe(0)
+    expect(root.querySelector('img')!.attributes.length).toBe(0)
+  })
+
+  it('an upper-case VALUE on an input sets the property, as value does', () => {
+    const root = container()
+    // @ts-expect-error the types refuse upper-case names too; this is the untyped-caller path
+    mount(root, h('input', { VALUE: 'typed' }))
+    const el = root.querySelector('input')!
+    expect(el.value).toBe('typed')
+    expect(el.hasAttribute('value')).toBe(false)
+  })
+
+  it('an SVG attribute keeps its case', () => {
+    const root = container()
+    mount(root, h('svg', { viewBox: '0 0 10 10' }))
+    expect(root.querySelector('svg')!.getAttribute('viewBox')).toBe('0 0 10 10')
+    expect([...root.querySelector('svg')!.attributes].map((x) => x.name)).toEqual(['viewBox'])
+  })
+
+  it('an SVG element refuses an upper-case on* string and an upper-case javascript: href', () => {
+    lints()
+    const root = container()
+    // @ts-expect-error the types refuse upper-case names too; this is the untyped-caller path
+    mount(root, h('svg', {}, h('a', { ONCLICK: 'x()', HREF: 'javascript:alert(1)', 'XLINK:HREF': 'javascript:alert(1)' })))
+    expect(root.querySelector('svg')!.firstElementChild!.attributes.length).toBe(0)
+  })
+})
+
+describe('markup and script routes beyond URLs', () => {
+  it('srcdoc is blocked, since the browser parses it as markup', () => {
+    const warns = lints()
+    const root = container()
+    // @ts-expect-error the types refuse upper-case names too; this is the untyped-caller path
+    mount(root, div({}, h('iframe', { srcdoc: '<script>alert(1)</script>' }), h('iframe', { SRCDOC: '<b>x</b>' })))
+    for (const el of root.querySelectorAll('iframe')) expect(el.attributes.length).toBe(0)
+    expect(warns().filter((w) => w.includes('srcdoc'))).toHaveLength(1)
+  })
+
+  it('an SVG animation cannot write a javascript: URL through to, from, by, or values', () => {
+    lints()
+    const root = container()
+    mount(root, h('svg', {},
+      h('a', {},
+        h('animate', { attributeName: 'href', to: 'javascript:alert(1)', from: ' javascript:x', by: 'javascript:y' }),
+        h('set', { attributeName: 'xlink:href', to: 'JAVASCRIPT:alert(1)' }),
+        h('animate', { values: 'https://ok/;javascript:alert(1)', attributeName: 'href' }),
+        h('animate', { attributeName: 'opacity', from: '0', to: '1', values: '0;1' }))))
+    const anims = [...root.querySelectorAll('animate, set')]
+    expect(anims.map((el) => [...el.attributes].map((x) => x.name))).toEqual([
+      ['attributeName'],
+      ['attributeName'],
+      ['attributeName'],
+      ['attributeName', 'from', 'to', 'values'],
+    ])
+  })
+})
+
+describe('attribute writes that the DOM rejects', () => {
+  it('an attribute name the DOM rejects reports and the rest of the element still mounts', () => {
+    const reports: string[] = []
+    restores.push(onRenderError((what) => reports.push(what)))
+    const root = container()
+    // @ts-expect-error the types refuse invalid names too; this is the untyped-caller path
+    mount(root, div({}, h('div', { 'a b': 'x', id: 'after' }), span({}, 'next')))
+    expect(root.querySelector('#after')).not.toBe(null)
+    expect(root.querySelector('span')!.textContent).toBe('next')
+    expect(reports).toEqual(['attribute "a b" could not be written'])
+  })
+
+  it('a bound attribute whose write throws reports and keeps its binding', async () => {
+    const reports: string[] = []
+    restores.push(onRenderError((what) => reports.push(what)))
+    const root = container()
+    const v = cell<unknown>(1)
+    // @ts-expect-error the types refuse a non-number value too; this is the untyped-caller path
+    mount(root, h('progress', { value: v, max: 10 }))
+    const el = root.querySelector('progress')!
+    const desc = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), 'value')
+    Object.defineProperty(el, 'value', {
+      configurable: true,
+      get: () => 1,
+      set: (x: unknown) => {
+        if (typeof x !== 'number') throw new TypeError('not a number')
+      },
+    })
+    v.cast('bad')
+    await tick()
+    expect(reports).toEqual(['attribute "value" could not be written'])
+    if (desc !== undefined) delete (el as unknown as Record<string, unknown>)['value']
+    v.cast(3)
+    await tick()
+    expect(el.value).toBe(3)
+  })
+
+  it('null on a string property clears it to the empty string, never "undefined"', async () => {
+    const root = container()
+    const v = cell<string | undefined>('x')
+    mount(root, input({ value: v }))
+    const el = root.querySelector('input')!
+    expect(el.value).toBe('x')
+    v.cast(undefined)
+    await tick()
+    expect(el.value).toBe('')
+  })
+
+  it('null on a numeric property removes the attribute instead of assigning undefined', async () => {
+    const reports: string[] = []
+    restores.push(onRenderError((what) => reports.push(what)))
+    const root = container()
+    const v = cell<number | undefined>(4)
+    mount(root, h('progress', { value: v, max: 10 }))
+    const el = root.querySelector('progress')!
+    v.cast(undefined)
+    await tick()
+    expect(reports).toEqual([])
+    expect(el.hasAttribute('value')).toBe(false)
+  })
+
+  it('a number value on a string property is not rewritten when it re-runs to the same number', async () => {
+    const writes = spySetter(HTMLInputElement.prototype, 'value')
+    const root = container()
+    const n = cell(5)
+    const other = cell(0)
+    mount(root, input({ value: () => (other(), n()) }))
+    expect(writes).toEqual([5 as unknown as string].map(String))
+    other.cast(1)
+    await tick()
+    expect(writes).toHaveLength(1)
+    expect(root.querySelector('input')!.value).toBe('5')
+  })
+})
+
+describe('mounting into an SVG foreignObject', () => {
+  it('children render in the XHTML namespace', () => {
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg')
+    const fo = document.createElementNS('http://www.w3.org/2000/svg', 'foreignObject')
+    svg.appendChild(fo)
+    document.body.appendChild(svg)
+    mount(fo, div({}, span({}, 'x')))
+    expect(fo.querySelector('div')!.namespaceURI).toBe('http://www.w3.org/1999/xhtml')
+    expect(fo.querySelector('span')!.namespaceURI).toBe('http://www.w3.org/1999/xhtml')
+    svg.remove()
+  })
+})
+
+describe('unkeyed siblings of a changing list', () => {
+  it('removing a keyed item keeps the trailing input and text nodes', async () => {
+    const root = container()
+    const rows = cell([1, 2, 3])
+    mount(root, div({}, () => [...rows().map((n) => span({ key: n }, String(n))), input({}), 'tail']))
+    const box = root.querySelector('input')!
+    const tail = root.firstElementChild!.lastChild!.previousSibling!
+    rows.cast([1, 3])
+    await tick()
+    expect(root.querySelector('input')).toBe(box)
+    expect(root.firstElementChild!.lastChild!.previousSibling).toBe(tail)
+    expect(root.textContent).toBe('13tail')
+  })
+
+  it('a conditional element ahead of an input keeps the input when it toggles', async () => {
+    const root = container()
+    const show = cell(true)
+    mount(root, div({}, () => [show() && div({}, 'x'), input({})]))
+    const box = root.querySelector('input')!
+    show.cast(false)
+    await tick()
+    expect(root.querySelector('input')).toBe(box)
+    show.cast(true)
+    await tick()
+    expect(root.querySelector('input')).toBe(box)
+    expect(root.firstElementChild!.firstElementChild!.textContent).toBe('x')
+  })
+})
+
+describe('static children and keys', () => {
+  it('a static child whose key changes is rebuilt, as it would be in a region', async () => {
+    const root = container()
+    const id = cell(1)
+    mount(root, () => div({}, input({ key: id() }), span({}, 'kept')))
+    const box = root.querySelector('input')!
+    const kept = root.querySelector('span')!
+    id.cast(1)
+    await tick()
+    expect(root.querySelector('input')).toBe(box)
+    id.cast(2)
+    await tick()
+    expect(root.querySelector('input')).not.toBe(box)
+    expect(root.querySelector('span')).toBe(kept)
+    expect(root.firstElementChild!.firstElementChild).toBe(root.querySelector('input'))
+  })
+})
+
+describe('duplicate keys', () => {
+  it('a keyed list with a repeated key warns once', async () => {
+    const warns = lints()
+    const root = container()
+    const keys = cell([1, 2, 2])
+    mount(root, ul({}, () => keys().map((k) => li({ key: k }, String(k)))))
+    keys.cast([1, 2, 2, 3])
+    await tick()
+    keys.cast([2, 2, 1])
+    await tick()
+    expect(warns().filter((w) => w.includes('duplicate key'))).toHaveLength(1)
+  })
+})
+
 describe('exit transitions and accessibility', () => {
   it('an exiting element is inert until it detaches', async () => {
     const root = container()

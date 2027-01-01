@@ -59,11 +59,21 @@ describe('match', () => {
     expect(run([el(li())], [li('a')]).from).toEqual([-1])
   })
 
-  it('stops the positional cursor at an old item that does not match', () => {
-    // the keyed old item blocks: the unkeyed entry does not reach the text behind it
-    expect(run([el(li('a')), text], [li(), 'x']).from).toEqual([-1, -1])
-    // text against an element: no match, and the element is still there for the next entry
+  it('lets unkeyed entries and text pass over keyed old items', () => {
+    expect(run([el(li('a')), text], [li(), 'x']).from).toEqual([-1, 1])
+    expect(run([el(li('a')), el(h('input'))], [h('input')]).from).toEqual([1])
+  })
+
+  it('matches the nth unkeyed element of a tag with the nth old one of that tag', () => {
+    // a falsy slot dropped ahead of an input leaves the input matched
+    expect(run([el(h('div')), el(h('input'))], [h('input')]).from).toEqual([1])
+    expect(run([el(h('input'))], [h('div'), h('input')]).from).toEqual([-1, 0])
+    expect(run([el(h('p')), el(h('div')), el(h('p'))], [h('div'), h('p'), h('p'), h('p')]).from).toEqual([1, 0, 2, -1])
+  })
+
+  it('matches the nth text with the nth old text, past elements of any kind', () => {
     expect(run([el(li())], ['x', li()]).from).toEqual([-1, 0])
+    expect(run([text, el(li('a')), text], [li('a'), 'x', 'y']).from).toEqual([1, 0, 2])
   })
 
   it('lets the cursor skip old items already taken by key', () => {

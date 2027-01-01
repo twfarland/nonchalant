@@ -62,10 +62,14 @@ flowchart TD
 `apply` flattens the new value to strings and vnodes (`flattenDynamic`), then
 `match` pairs each with a current item, without touching the DOM:
 
-- Keyed vnodes match by key (`key: 0` is a key: presence, not truthiness);
-  unkeyed ones and text match positionally, against the first item not yet
-  matched, and the cursor advances only past a match. An element match also
-  needs the same tag and the same keyedness.
+- Keyed vnodes match by key (`key: 0` is a key: presence, not truthiness)
+  and the same tag. Unkeyed vnodes match by tag and ordinal: the nth unkeyed
+  `input` reuses the nth unkeyed old `input`, whatever keyed rows or other
+  tags came and went around it, so removing a row, or a `cond && el` flipping
+  to `false` ahead of an input, keeps the input (and its focus and typed
+  text). Text matches the nth old text the same way. Keyed and unkeyed never
+  pair. A repeated key warns once (`lint`); only one of the repeats can keep
+  the node.
 - Each matched element is then patched in place (`patchElement`), in order,
   interleaved with building the unmatched ones. A reference-equal vnode is
   skipped without looking inside. A tag change builds a new element; so does an
@@ -73,7 +77,10 @@ flowchart TD
   into a new item.
 - Items left unmatched are removed (see [Exit](#exit)).
 
-`packages/dom/test/keyed.test.ts` covers `match` and `keepers` as tables.
+`packages/dom/test/keyed.test.ts` covers `match` and `keepers` as tables;
+`keyed.property.test.ts` drives random lists mixing keyed rows, unkeyed
+elements, and text through the DOM and checks every survivor that rule
+promises keeps its node.
 
 **Moves.** Each surviving item records its old position. `keepers(from)` marks
 one longest strictly increasing subsequence of those positions; those nodes are
@@ -100,7 +107,9 @@ the clear case in `bench.test.ts` cover both paths.
    the new vnode are removed; names whose value is a different reference are
    re-applied; the same reference (the same binding function included) is left
    alone.
-2. Children, position by position (`patchChildren`). A text child whose string
+2. Children, position by position (`patchChildren`). A vnode child whose key
+   changed (added, removed, or different) is rebuilt, as it would be in a
+   region, so `input({ key: id })` resets when `id` does. A text child whose string
    is unchanged writes nothing. A hole whose old and new slots are both
    functions is **rebound**: the new function is swapped into the hole's
    binding (`rebind`), which re-runs once and diffs the region against its
@@ -119,8 +128,16 @@ closures writes nothing, re-adds no listener, and creates no effect
 
 **No-op writes are skipped.** `setAttrValue` compares with `getAttribute` (or
 the property, for `value`/`checked`/`selected`) before writing, and removes
-only attributes that are present. A binding that re-runs to the value already
-in the DOM costs a read.
+only attributes that are present. A value bound to a string property is
+compared as a string, so `input({ value: 5 })` re-running writes nothing. A
+binding that re-runs to the value already in the DOM costs a read.
+
+`null` or `undefined` on a property sets `''` on a string property (never
+`"undefined"`), `false` on a boolean one, and removes the attribute on any
+other (`progress.value = undefined` would throw). A write the DOM rejects
+anyway (an invalid attribute name, a typed property given the wrong type) is
+reported through `onRenderError` and the rest of the element still mounts; a
+binding whose write fails keeps running.
 
 ## Listeners
 
@@ -143,9 +160,20 @@ listens for `Click` (the sink warns once; the attribute types reject it).
 
 ## Attribute policy
 
+Names are compared lowercased, because an HTML element's `setAttribute`
+lowercases them: `ONCLICK` is an `on*` name and `HREF` a URL attribute. On an
+HTML element the name is written lowercased too (`VALUE` sets the property);
+SVG and MathML names keep their case (`viewBox`), but the guards still
+compare them lowercased.
+
 `setAttrValue` removes a `javascript:` URL from `href`, `src`, `action`,
 `formaction`, and `xlink:href`, testing the scheme after stripping
-U+0000–U+0020 as browsers do (`isJavascriptUrl`). `aria-*` booleans render as
+U+0000–U+0020 as browsers do (`isJavascriptUrl`). On an SVG `<animate>` or
+`<set>` the same check covers `to`, `from`, `by`, and each `;`-separated entry
+of `values`, whatever `attributeName` names, since it may arrive later or be
+rebound to `href`. `srcdoc` is refused outright with a lint: the browser parses
+it as markup, which would break the rule that no string becomes markup. Set
+`el.srcdoc` yourself if you mean it. `aria-*` booleans render as
 `"true"`/`"false"` (`attrText`). An object value warns once (it would stringify
 to `[object Object]`). Warnings go through `lint`, which prints each distinct
 message once, not once per row. `attribute.test.ts` holds the tables for both

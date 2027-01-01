@@ -186,9 +186,10 @@ boolean there renders as `"true"` or `"false"` — an absent `aria-pressed` mean
 
 Strings are never parsed as markup: text becomes text nodes and attribute
 values go through `setAttribute`, so HTML in application data remains inert
-text. Two attribute-level routes are closed as well: a `javascript:` URL in
-`href`, `src`, `action`, `formaction`, or `xlink:href` is removed (checked
-after stripping the control and space characters browsers ignore), and an
+text. The attribute-level routes are closed as well, whatever the name's case:
+a `javascript:` URL in `href`, `src`, `action`, `formaction`, or `xlink:href`
+(or in an SVG animation's values) is removed (checked after stripping the
+control and space characters browsers ignore), `srcdoc` is refused, and an
 `on*` attribute accepts only a function, never a string of script. Other URLs
 pass through as given, so treat user-supplied URLs as untrusted (the sink's
 attribute policy is listed under `@nonchalant/dom` in the

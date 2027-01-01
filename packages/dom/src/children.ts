@@ -1,9 +1,10 @@
-// An element's static children, patched position by position. Text and
+// An element's static children, patched position by position (a vnode whose
+// key changed is rebuilt, as in a region). Text and
 // vnodes render in place; every other slot becomes a hole: a marker plus a
 // region, fed by a binding (thunk or process), a promise, or an async iterable.
 
 import { binding, rebind, unbind, untracked } from '@nonchalant/core'
-import type { Binding, Slot } from '@nonchalant/core'
+import type { Binding, Slot, VNode } from '@nonchalant/core'
 import { patchElement, renderElement, disposeElItem } from './element.ts'
 import type { ElItem } from './element.ts'
 import { createRegion, drive, isAsyncIterable, isPromise, isVNode } from './region.ts'
@@ -136,7 +137,8 @@ function patchChildRec(doc: Document, parent: ElItem, old: ChildRec, slot: Slot)
     old.slot = slot
     return old
   }
-  if (old.kind === 'el' && isVNode(slot)) {
+  // a changed key means a different item, as it does in a region: rebuild
+  if (old.kind === 'el' && isVNode(slot) && sameKey(old.item.vnode.attrs, slot.attrs)) {
     if (patchElement(doc, old.item, slot)) {
       old.slot = slot
       return old
@@ -154,6 +156,9 @@ function patchChildRec(doc: Document, parent: ElItem, old: ChildRec, slot: Slot)
   removeChildRec(old)
   return fresh
 }
+
+const sameKey = (a: VNode['attrs'], b: VNode['attrs']): boolean =>
+  'key' in a ? 'key' in b && a['key'] === b['key'] : !('key' in b)
 
 const nextAnchor = (parent: ElItem, from: ChildRec): ChildNode | null => {
   const idx = parent.children.indexOf(from)

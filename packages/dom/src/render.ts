@@ -1,8 +1,10 @@
 // The DOM sink. Interprets VNode trees (plain data) into real nodes:
 // createElement / createTextNode / setAttribute only — no string is ever
-// parsed as markup, so markup injection is impossible by construction. Two
-// attribute-level injection routes are closed too: javascript: URLs in URL
-// attributes are dropped, and on* attributes take only functions.
+// parsed as markup by the sink, so markup injection is impossible by
+// construction. The attribute-level routes are closed too, with names compared
+// in any case: javascript: URLs in URL attributes (and in an SVG <animate> or
+// <set> value, which could write one into href) are dropped, srcdoc (markup
+// the browser parses) is refused, and on* attributes take only functions.
 //
 // Granularity: static structure renders once; every dynamic slot (a thunk or a
 // process placed in the tree) becomes a marker-anchored *region* driven by one
@@ -50,7 +52,8 @@ export function mount(container: Element, view: View): Disposable {
   const doc = container.ownerDocument
   const marker = doc.createComment('')
   container.appendChild(marker)
-  const ns = container.namespaceURI ?? XHTML_NS
+  // a foreignObject is SVG, but its content is HTML
+  const ns = container.localName === 'foreignObject' ? XHTML_NS : (container.namespaceURI ?? XHTML_NS)
   const region = createRegion(doc, container, marker, ns)
   let fx: Binding | undefined
   if (typeof view === 'function') fx = binding(drive(region, view, 'view read'))
