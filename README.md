@@ -7,88 +7,100 @@
 > migration path. Read it, run the demos, take the ideas — but do not put it in
 > production.
 
-One way to write application state, from a button to a server-side workflow
-to an AI agent. Each piece is a plain async generator: the page updates exactly
-where it changed, and the same code moves to a worker or a server, or survives
-a restart, without being rewritten.
+A full-stack TypeScript runtime for stateful processes. One primitive, a plain
+async generator with a mailbox, holds server state, durable workflows, AI
+agents, and the interface that watches them. It survives a crash when you ask
+it to, and it runs on a server, in a worker, or in a browser tab without being
+rewritten.
 
 **[Read the site](https://twfarland.github.io/nonchalant/)**: an overview, a
 guide, live demos, the documentation, and the example gallery.
 
 ## Why it exists
 
-A typical TypeScript app keeps its state in five or six tools, each very good
-at its own layer: React hooks or Solid signals for components, Redux or Zustand
-for shared state, TanStack Query for server data, Socket.io or Liveblocks for
-live updates, Temporal or Inngest for work that must survive a restart, and
-LangGraph or the Vercel AI SDK once an agent arrives. The cost is at the seams.
-Each has its own lifecycle, cancellation, errors, and tests; state that
-outgrows one is rewritten for the next; and a good share of app code exists
-only to keep them in step, invalidating a cache when a socket speaks or
-mirroring a workflow's status into something the UI can poll. The bugs repeat
-at every layer, too: actions racing each other, callbacks reading stale values,
-responses that land after the user has moved on.
+A production TypeScript system keeps its state in half a dozen tools, each
+very good at its own layer. Follow one feature, an order, as it grows: a
+request handler, then a job queue (BullMQ) when charging is slow, a workflow
+engine (Temporal, Inngest, Restate) when a crash mid-charge gets expensive, a
+WebSocket channel, a client cache (TanStack Query), and a store (Redux,
+Zustand, signals) when customers want live status, and an agent framework
+(LangGraph, Mastra) when support wants an assistant that issues refunds. The
+cost is at the seams. Each tool has its own lifecycle, retries, cancellation,
+errors, and tests; logic that outgrows one is rewritten for the next; and a
+good share of the code exists only to keep them in step, writing a workflow's
+status where an endpoint can report it, publishing an event so a socket can
+push it, invalidating a cache when it arrives. The bugs repeat at every layer:
+two requests racing for one record, a retry that charges twice, an answer that
+lands after everyone has moved on.
 
-Nonchalant covers all of those layers with one primitive, and it is one
-JavaScript already has. An async generator keeps state in local variables,
-takes input in order with `for await`, publishes with `yield`, and cleans up in
-`finally`. That is
-nearly everything a piece of application state needs. Nonchalant runs the
-generator as a **process**, and `spawn` returns a typed handle for reading its
-state, sending it messages, and disposing it.
+Nonchalant covers those layers with one primitive: the actor model Erlang has
+run backends on for decades, expressed with something JavaScript already has.
+An async generator keeps state in local variables, takes input in order with
+`for await`, publishes with `yield`, and cleans up in `finally`. Nonchalant
+runs it as a **process** with a mailbox and an address, and supplies the rest:
+journaling for crash recovery, transport across threads and networks, and
+precise updates to whoever is watching.
 
-```ts
-import { spawn } from '@nonchalant/core'
+<!-- ts-prelude
+import { define, spawn } from '@nonchalant/core'
 import type { Self } from '@nonchalant/core'
 import { mount } from '@nonchalant/dom'
 import { button, div, span } from '@nonchalant/dom/tags'
-
-const counter = spawn(async function* (self: Self<number>) {
+import { serve } from '@nonchalant/host'
+import { connect, webSocketTransport } from '@nonchalant/wire'
+-->
+```ts
+async function* counter(self: Self<number>) {
   let n = 0                          // the state: an ordinary variable
   yield n                            // publish it
   for await (const d of self) {      // take each message, in order
     n += d
     yield n                          // publish the new state
   }
-}, undefined, { initial: 0 })
+}
 
+// on a server: serve it by name
+const defs = { counter: define(counter, { initial: 0 }) }
+await serve(defs, { port: 4321 })
+
+// in another service, or a browser tab: reach the same process
+const remote = connect<typeof defs>(webSocketTransport('ws://localhost:4321'))
+const shared = remote.lookup('counter', undefined)
+shared.cast(1)
+
+// on a page: bind it, and only that spot updates
 mount(document.getElementById('app')!, div({},
-  button({ onclick: () => counter.cast(-1) }, '−'),
-  span({}, counter),                 // a binding: updates itself, nothing else re-runs
-  button({ onclick: () => counter.cast(1) }, '+')))
+  button({ onclick: () => shared.cast(1) }, '+'),
+  span({}, shared)))
 ```
 
-The view runs once. A process or a function placed in the tree is a binding
-that updates only its own spot on the page when the state it read changes, so
-there is nothing to memoize and no dependency array to keep in sync. From
-there the same process can grow without being rewritten: shared by name
-through a registry (which doubles as dependency injection and a query cache),
-moved to a worker or a server by changing one line, or made durable so it
-survives a restart (a durable body restores from its last saved snapshot and
-runs side effects through recorded steps; [docs/server.md](docs/server.md) has
-the rules). It is not a React component model, an Erlang runtime, or a full
-query client.
+The body knows nothing about where it runs. The same process can live in
+memory (`spawn`), be shared by name through a registry (which doubles as
+dependency injection and a query cache), move to a worker, tab, or server by
+changing one line, or be wrapped in `durable` so it survives a restart (a
+durable body restores from its last saved snapshot and runs side effects
+through recorded steps; [docs/server.md](docs/server.md) has the rules). It is
+not an Erlang runtime, a cluster manager, or a React component model.
 
 ## What it offers
 
-- **Views execute once.** A view returns a tree containing live bindings.
-  Updates do not call the view again, so there is no need to stabilize callbacks
-  or maintain dependency arrays. Structure changes through keyed lists and
-  replaceable regions: a binding that returns a subtree, which the renderer
-  patches or swaps in place without touching the rest of the tree.
+- **Durable execution is a wrapper, not a platform.** `durable(proc, opts)`
+  journals each message before it is handled and each `d.step` result as it
+  completes, and commits the new state with its place in the log atomically.
+  Recovery loads one snapshot and redelivers the interrupted message; completed
+  steps return their saved results instead of running again. Timers survive
+  restarts through a `scheduler`, and the eight-method `Store` is epoch-fenced,
+  so two servers never both commit for one key. The in-memory store ships; a
+  SQLite adapter in `examples/durable-sqlite` passes the same conformance
+  suite. The journal is specified in Quint, and CI replays the model's traces
+  through the real wrapper and kills the host at every store write.
 
-- **Updates are limited to affected readers.** Write standard immutable updates
-  and yield the next snapshot. Nonchalant compares it with the previous value
-  and notifies readers only when a path they used has changed. CI verifies that
-  changing one label in a 50-row list performs one DOM write. It also limits the
-  60 fps game demo to one view yield and at most two DOM writes in its busiest
-  frame.
-
-```ts nocheck
-s = { ...s, total: s.total + item.price }   // update immutably
-yield s                                     // diffed → only /total readers wake;
-                                            // a binding on items[3].done sleeps through it
-```
+- **Agents are processes.** An agent loop, its tools, and a human-approval
+  gate are each a process: tools are reached with `call()`, approval is a call
+  nobody has answered yet, and a durable run resumes after a crash without
+  asking the model again. `examples/agent` has real Claude and OpenAI adapters
+  on plain `fetch`; `multi-agent/` and `delegation/` add hand-off, shared
+  budgets, and parallel sub-agents.
 
 - **The mailbox handles messages sequentially.** A process's state never sees
   two updates interleave; repeated submissions queue and are handled in turn.
@@ -139,6 +151,25 @@ const shop = registry({ cart: define(cart) })                       // this tab
 // const shop = connect<Shop>(portTransport(new Worker(url)))       // another thread
 // const shop = connect<Shop>(broadcastChannelTransport('shop'))    // another tab
 // const shop = connect<Shop>(webSocketTransport('wss://…'))        // another machine
+```
+
+- **Views execute once.** A view returns a tree containing live bindings.
+  Updates do not call the view again, so there is no need to stabilize callbacks
+  or maintain dependency arrays. Structure changes through keyed lists and
+  replaceable regions: a binding that returns a subtree, which the renderer
+  patches or swaps in place without touching the rest of the tree.
+
+- **Updates are limited to affected readers.** Write standard immutable updates
+  and yield the next snapshot. Nonchalant compares it with the previous value
+  and notifies readers only when a path they used has changed. CI verifies that
+  changing one label in a 50-row list performs one DOM write. It also limits the
+  60 fps game demo to one view yield and at most two DOM writes in its busiest
+  frame.
+
+```ts nocheck
+s = { ...s, total: s.total + item.price }   // update immutably
+yield s                                     // diffed → only /total readers wake;
+                                            // a binding on items[3].done sleeps through it
 ```
 
 - **Processes can be tested directly.** `Self` is an interface implemented by
@@ -204,6 +235,18 @@ const counter = reducer(() => 0, count)  // a Proc, like any async generator
 
 ## Compared to what you know
 
+On the server:
+
+| | you write | after a crash | runs on | a UI follows it through |
+|---|---|---|---|---|
+| **Temporal** | deterministic workflows + activities | replays the event history | a Temporal cluster and your workers | your API, or its queries and signals |
+| **Restate / DBOS** | ordinary handlers with journaled steps | re-runs, skipping completed steps | a Restate server / your Postgres | your API |
+| **Erlang/OTP** | processes with mailboxes | a supervisor restarts with fresh state | the BEAM | channels or LiveView |
+| **LangGraph** | a graph of nodes over shared state | resumes from a per-step checkpoint | Python or JS, plus a checkpointer | its streaming API |
+| **nonchalant** | generator processes | loads a snapshot, redelivers the message; completed steps don't re-run | any JS runtime, over a store you choose | the same registry lookup, as patches |
+
+In the browser:
+
 | | you write | state lives in | updates happen by | state addressable over the wire |
 |---|---|---|---|---|
 | **React** | functions, re-run every update | hooks | re-render + vdom diff | no |
@@ -213,16 +256,20 @@ const counter = reducer(() => 0, count)  // a Proc, like any async generator
 | **LiveView** | server templates | server assigns | HTML diffs over the wire | server-only |
 | **nonchalant** | generator processes | plain `let` locals | yield → diff → wake by path | local or remote registry lookup |
 
-These libraries make different tradeoffs. The [migration guide](docs/migration.md)
-describes Nonchalant's costs, including the lack of built-in JSX ergonomics,
-explicit thunks for reactive expressions, and no BEAM-style preemption.
+These make different tradeoffs, and several are far more mature.
+[Processes on the server](docs/server.md) sets the durable design against
+Temporal's and Restate's, with its current limits; the
+[migration guide](docs/migration.md) describes the costs on the client,
+including the lack of built-in JSX ergonomics, explicit thunks for reactive
+expressions, and no BEAM-style preemption.
 
 ## Try it
 
 ```sh
 pnpm install
 pnpm dev         # the doc site at /, the example gallery at /examples/
-pnpm test        # the whole suite, including the perf and granularity budgets
+pnpm test        # the whole suite: units, crash points, model traces, budgets
+pnpm models      # the Quint models of the durable journal and the wire session
 pnpm size        # what each entry point costs, min+gzip
 pnpm check       # strict TypeScript across packages, examples, the site, and doc samples
 pnpm build:site  # the static site, as GitHub Pages publishes it
@@ -232,6 +279,7 @@ pnpm build:site  # the static site, as GitHub Pages publishes it
 
 | doc | what it is |
 |---|---|
+| [Processes on the server](docs/server.md) | virtual actors, durable execution, agent loops, and current limits |
 | [Thinking in processes](docs/tutorial.md) | build a cart locally, then move it to a server |
 | [Concepts](docs/concepts.md) | the reference: each concept, its contract, its tests |
 | [API reference](docs/api.md) | every export of every package, with its signature |
@@ -239,7 +287,6 @@ pnpm build:site  # the static site, as GitHub Pages publishes it
 | [Recipes](docs/recipes.md) | typeahead, forms, query cache, routing, undo/redo, drag, durability |
 | [Testing](docs/testing.md) | driving generators directly, transcripts, views as data |
 | [Migration](docs/migration.md) | coming from React, Solid, or LiveView |
-| [Processes on the server](docs/server.md) | virtual actors, durable execution, agent loops, and current limits |
 | [Hosting safely](docs/hosting.md) | authentication, browser origins, and deployment boundaries |
 | [Protocol](docs/PROTOCOL.md) | the data wire and conformance rules |
 | [Examples](examples/README.md) | the demo ladder |
@@ -251,10 +298,10 @@ pnpm build:site  # the static site, as GitHub Pages publishes it
 | package | contents |
 |---|---|
 | `@nonchalant/core` | `Process`, `spawn`, `derive`, the registry, `reconcile`, the reactive graph, and the optional `cell` and `reducer` sugar. Zero dependencies, no DOM. |
-| `@nonchalant/dom` | tag constructors, `h()`, the DOM sink, keyed reconciliation, `mount`. |
-| `@nonchalant/wire` | the protocol, codec, transports (WebSocket, worker port, BroadcastChannel, in-memory), `connect`. Isomorphic. |
 | `@nonchalant/durable` | `durable(proc)`: the message journal, the effect journal, durable calls, and the `Store` port. Isomorphic; ships the in-memory adapter. |
 | `@nonchalant/host` | the Node WebSocket host: handshake authorization, origin policy, per-connection registry scoping, and connection limits. |
+| `@nonchalant/wire` | the protocol, codec, transports (WebSocket, worker port, BroadcastChannel, in-memory), `connect`. Isomorphic. |
+| `@nonchalant/dom` | tag constructors, `h()`, the DOM sink, keyed reconciliation, `mount`. |
 
 ## Credits and prior art
 
