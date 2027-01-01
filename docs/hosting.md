@@ -131,8 +131,8 @@ rather than from the message. A throwing `admit` counts as a refusal.
 A client also chooses whether a message arrives as a cast or a call, and the
 two are not interchangeable. A call member sent as a cast reaches a `case`
 that calls `msg.reply`, with no one to reply to; a cast member sent as a call
-reaches a `case` that never replies, so the call waits until the process
-ends. `calls` lists, per schema name, the message types the process answers
+reaches a `case` that never replies, so the call waits for an answer that
+never comes. `calls` lists, per schema name, the message types the process answers
 as calls (its `Call<…>` members; `[]` for none). For a listed name the host
 drops a cast of a call type and answers a call of any other type with a
 `WireError` (`message refused: not a call`), before `admit` runs
@@ -142,9 +142,11 @@ it is not left open either: every cast the host delivers carries an inert,
 non-enumerable `reply`, so a call member sent as a cast finds one that does
 nothing instead of crashing the process (`wire.edges.test.ts`: `with no
 declaration …`; a durable process gives its casts the same on replay,
-`findings.test.ts` "castAsCall"). A cast member sent as a call still waits
-unanswered, held by `maxCallsPerConnection`, so declare `calls` for every
-name a client may reach. A gateway declares them
+`findings.test.ts` "castAsCall"). A cast member sent as a call is still
+delivered and waits unanswered until `callTimeoutMs` raises `call timed out`
+to its caller (the cast still applies; `wire.edges.test.ts`: `a cast member
+sent as a call to a name with no declaration …`), so declare `calls` for
+every name a client may reach. A gateway declares them
 as its `calls`; with no `scope`, pass them to `serve` as its `calls` option,
 which applies to every connection whose gateway declares none
 (`host.test.ts`: `serve's calls keeps a call member …`). `admit`'s `op` can
@@ -210,6 +212,10 @@ The host applies these per connection, or per client where noted:
   and not yet answered. A call past it raises `call limit reached` to that
   client before reaching any process, so one client cannot pile up calls
   behind a slow process without bound.
+- `callTimeoutMs` (default 60 s) bounds how long a call waits for its answer.
+  A call still unanswered then raises `call timed out` with its id and is
+  abandoned, freeing its slot; the process's own work goes on. A call that
+  waits on a person (an approval gate) needs a longer one, or `Infinity`.
 - `messageRate` caps a connection's casts and calls together, as a token
   bucket: 200 per second with a burst of 1000 by default. Every cast and call
   spends a token; with none left a cast is dropped and a call raises
@@ -337,11 +343,12 @@ test that enforces it:
 | `authorize` | none | Connections and `GET /schema` without a credential. A throwing `authorize` is a 500, and a client that drops mid-check cannot crash the host. | `host.test.ts`: `checks browser origins and authorization before accepting a connection`, `an authorize that throws is a 500 …`, `a client that resets its socket while authorize is pending does not crash the host` |
 | `scope` | every connection shares the registry | A client naming another user's process: the server chooses the arguments. | `host.test.ts`: `scope gives each connection its own lookup gateway closed over the request` |
 | message check and `admit` | objects with a string `type` only; no `admit` | A malformed message crashing a process everyone watches; a client stamping facts (a sender) it must not choose. | `packages/wire/test/wire.edges.test.ts`: `a message that is not an object with a string type never reaches the process`, `admit refuses a malformed message …`, `admit can replace a message …` |
-| `calls` | unchecked | A call member sent as a cast crashing a body that replies to it; a cast member sent as a call waiting forever for a reply. | `packages/wire/test/wire.edges.test.ts`: `declared calls refuse a call member sent as a cast …`, `admit is told whether a message came as a cast or a call` |
+| `calls` | unchecked (casts carry an inert `reply`; `callTimeoutMs` ends an unanswered call) | A call member sent as a cast crashing a body that replies to it; a cast member sent as a call waiting for a reply that never comes. | `packages/wire/test/wire.edges.test.ts`: `declared calls refuse a call member sent as a cast …`, `admit is told whether a message came as a cast or a call` |
 | `principal` | a random one per connection | One client reading or colliding with another's durable call answers by reusing a `callId`. | `host.test.ts`: `client callIds are namespaced per connection unless scope names a principal` |
 | `lookupRate`, `totalLookupRate` | 100 per 10 s (burst 1000, or the watch cap if larger) per client; 1000 per s (burst 10 000) in all | A client, or many, filling the registry with spawns. Refusals are retryable, so a client's refs past a burst catch up by backoff. | `host.test.ts`: `the default per-connection burst …`, `reconnecting does not refill …`, `totalLookupRate bounds …`; `wire.edges.test.ts`: `refs a rate limit refused catch up by backoff …` |
 | `maxWatchesPerConnection` | 1000 | One connection pinning processes open without bound. | `host.test.ts`: `caps a connection at 1000 watched refs by default; the 1001st raises` |
 | `maxCallsPerConnection` | 256 | One connection piling up unanswered calls. | `host.test.ts`: `caps a connection at 256 unanswered calls by default; the 257th raises with its id` |
+| `callTimeoutMs` | 60 s | A body that never replies (a cast member sent as a call) holding its caller and a call slot. | `host.test.ts`: `callTimeoutMs raises for a call nobody answers, and frees its slot`; `wire.edges.test.ts`: `a call unanswered past callTimeout raises with its id …` |
 | `messageRate` | 200 per s (burst 1000) per connection | One connection flooding a shared process with casts and calls. | `host.test.ts`: `messageRate raises for a call past a connection's burst …`; `wire.edges.test.ts`: `messageRate drops a cast and raises for a call …` |
 | reply encoding | a reply that is not JSON raises to its caller | A process replying with a BigInt or a cycle leaving the call hanging and an unhandled rejection in the host. | `wire.edges.test.ts`: `replies that are not JSON reject that call with a raise for its id …` |
 | `maxEntries` | 10 000 | Unwatched processes accumulating. | `host.test.ts`: `maxEntries evicts the least recently looked-up unwatched entry` |

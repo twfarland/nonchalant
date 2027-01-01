@@ -13,6 +13,7 @@ export interface Limits {
   maxEntries: number
   maxCalls: number
   messageRate: RateLimit
+  callTimeout: number
 }
 
 export interface LimitOpts {
@@ -24,6 +25,7 @@ export interface LimitOpts {
   maxEntries?: number
   maxCallsPerConnection?: number
   messageRate?: RateLimit
+  callTimeoutMs?: number
 }
 
 // NaN or a zero window would make every refill NaN, and NaN < 1 never refuses
@@ -58,7 +60,11 @@ export function resolveLimits(opts: LimitOpts | undefined): Limits {
   if (!countOrInfinity(maxCalls))
     throw new Error('nonchalant/host: maxCallsPerConnection must be a non-negative integer or Infinity')
   const messageRate = checkRate('messageRate', opts?.messageRate ?? { max: 200, perMs: 1_000, burst: 1_000 })
-  return { heartbeatMs, maxWatches, lookupRate, totalRate, maxBuffered, maxEntries, maxCalls, messageRate }
+  const callTimeout = opts?.callTimeoutMs ?? 60_000
+  // a timer past 2^31 - 1 ms fires at once
+  if (!(callTimeout === Infinity || (callTimeout > 0 && callTimeout <= 2 ** 31 - 1)))
+    throw new Error('nonchalant/host: callTimeoutMs must be a positive duration of at most 2^31 - 1 ms, or Infinity')
+  return { heartbeatMs, maxWatches, lookupRate, totalRate, maxBuffered, maxEntries, maxCalls, messageRate, callTimeout }
 }
 
 export interface BindOpts {

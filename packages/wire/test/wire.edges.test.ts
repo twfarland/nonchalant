@@ -285,6 +285,20 @@ describe('cast and call', () => {
     stop()
   })
 
+  it('a cast member sent as a call to a name with no declaration raises at callTimeout; the cast still applies', async () => {
+    const { link, client, teardown } = tallyHostWith({ callTimeout: 20 })
+    client.send({ op: 'lookup', ref: 'r1', name: 'tally', v: 3 })
+    await until(() => client.received.length === 1)
+    client.send({ op: 'call', ref: 'r1', id: 1, msg: { type: 'bump' } }) // bump never replies
+    await link.settle()
+    await until(() => client.received.some((m) => m.op === 'raise'))
+    expect(client.received.filter((m) => m.op === 'raise')).toStrictEqual([{ op: 'raise', ref: 'r1', error: { message: 'call timed out', id: 1 } }])
+    client.send({ op: 'call', ref: 'r1', id: 2, msg: { type: 'read' } })
+    await until(() => client.received.some((m) => m.op === 'reply'))
+    expect(client.received.find((m) => m.op === 'reply')).toStrictEqual({ op: 'reply', ref: 'r1', id: 2, value: 2 }) // the bump and the read
+    teardown()
+  })
+
   it('declarations cover only the names they list, and an inherited key declares nothing', async () => {
     const { link, client, teardown } = tallyHost((reg) => ({ ...reg, calls: { other: ['bump'] } }))
     client.send({ op: 'lookup', ref: 'r1', name: 'tally', v: 3 })
@@ -447,6 +461,52 @@ describe('message limits', () => {
     for (const maxCalls of [-1, 1.5, Number.NaN]) expect(() => expose(reg, link.host, { maxCalls })).toThrow(/maxCalls/)
     for (const messageRate of [{ max: 2, perMs: 0 }, { max: 1.5, perMs: 10 }, { max: 1, perMs: 10, burst: -1 }])
       expect(() => expose(reg, link.host, { messageRate })).toThrow(/messageRate/)
+  })
+
+  it('refuses a call timeout that is not a positive duration a timer can hold', () => {
+    const reg = registry({ latch: define(latch) })
+    const link = memoryPair()
+    for (const callTimeout of [0, -1, Number.NaN, 2 ** 31]) expect(() => expose(reg, link.host, { callTimeout })).toThrow(/callTimeout/)
+    expose(reg, link.host, { callTimeout: Infinity })()
+  })
+
+  it('a call unanswered past callTimeout raises with its id, frees its slot, and a late answer is never sent', async () => {
+    const link = memoryPair()
+    const reg = registry({ latch: define(latch) })
+    const stop = expose(reg, link.host, { maxCalls: 1, callTimeout: 20 })
+    const client = rawClient(link.client)
+    client.send({ op: 'lookup', ref: 'r1', name: 'latch', v: 3 })
+    await until(() => client.received.length === 1)
+    client.send({ op: 'call', ref: 'r1', id: 1, msg: { type: 'wait' } })
+    await new Promise((resolve) => setTimeout(resolve, 40))
+    expect(client.received.slice(1)).toStrictEqual([{ op: 'raise', ref: 'r1', error: { message: 'call timed out', id: 1 } }])
+
+    client.send({ op: 'call', ref: 'r1', id: 2, msg: { type: 'wait' } }) // the timed-out call's slot is free
+    client.send({ op: 'cast', ref: 'r1', msg: { type: 'open' } })
+    await until(() => client.received.length === 3)
+    await link.settle()
+    await tick()
+    expect(client.received.slice(2)).toStrictEqual([{ op: 'reply', ref: 'r1', id: 2, value: 2 }]) // id 1's late answer is dropped
+    client.unsubscribe()
+    stop()
+    reg.evict('latch')
+  })
+
+  it('a call answered in time clears its timer: no raise follows the reply', async () => {
+    const link = memoryPair()
+    const reg = registry({ latch: define(latch) })
+    const stop = expose(reg, link.host, { callTimeout: 30 })
+    const client = rawClient(link.client)
+    client.send({ op: 'lookup', ref: 'r1', name: 'latch', v: 3 })
+    await until(() => client.received.length === 1)
+    client.send({ op: 'call', ref: 'r1', id: 1, msg: { type: 'wait' } })
+    client.send({ op: 'cast', ref: 'r1', msg: { type: 'open' } })
+    await until(() => client.received.length === 2)
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    expect(client.received.slice(1)).toStrictEqual([{ op: 'reply', ref: 'r1', id: 1, value: 1 }])
+    client.unsubscribe()
+    stop()
+    reg.evict('latch')
   })
 
   it('a call past maxCalls in flight raises with its id; answered calls free their slots', async () => {

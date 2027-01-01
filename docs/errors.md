@@ -141,6 +141,7 @@ arrives as a `WireError`, whose `detail` is the JSON the host sent (at least
 | a call to a process that accepts no calls | unchanged | that call rejects: `not callable` |
 | a call whose type the gateway's `calls` does not list for that name | unchanged | that call rejects: `message refused: not a call` |
 | a call past the session's `maxCalls`, or past its `messageRate` | unchanged | that call rejects with the host's error |
+| a call unanswered past the session's `callTimeout` | unchanged | that call rejects: `call timed out` |
 | a reply the host cannot encode as JSON (a BigInt, a cycle) | unchanged | that call rejects with the encoding error |
 | the transport reopened without closing first (a BroadcastChannel host announcing again) | unchanged | reject: `transport reopened` |
 

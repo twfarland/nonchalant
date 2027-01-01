@@ -74,6 +74,14 @@ export interface ExposeOpts {
    * its id, so one client cannot flood a process everyone shares. Omit for no cap.
    */
   messageRate?: Rate
+  /**
+   * Milliseconds a call may wait for its answer. A call still unanswered then
+   * raises with its id and is abandoned (the process's own work goes on), so
+   * a body that never replies (a cast member sent as a call to a name that
+   * declares no `calls`) cannot hold the caller or its slot under `maxCalls`.
+   * Omit for no limit, which a call waiting on a person needs.
+   */
+  callTimeout?: number
 }
 
 /** `max` tokens refill evenly over each `perMs`, up to `burst` (default `max`) held at once. */
@@ -124,6 +132,10 @@ export function expose(reg: Exposable, transport: Transport, opts?: ExposeOpts):
   const maxCalls = opts?.maxCalls ?? Infinity
   if (!(maxCalls === Infinity || (Number.isInteger(maxCalls) && maxCalls >= 0)))
     throw new Error('nonchalant/wire: maxCalls needs a non-negative integer or Infinity')
+  const callTimeout = opts?.callTimeout ?? Infinity
+  // a timer past 2^31 - 1 ms fires at once
+  if (!(callTimeout === Infinity || (callTimeout > 0 && callTimeout <= 2 ** 31 - 1)))
+    throw new Error('nonchalant/wire: callTimeout needs a positive number of milliseconds, at most 2^31 - 1, or Infinity')
   const takeLookup = bucket(opts?.lookupRate)
   const takeMessage = bucket(opts?.messageRate)
   let callsInFlight = 0
@@ -197,11 +209,16 @@ export function expose(reg: Exposable, transport: Transport, opts?: ExposeOpts):
             out({ op: 'raise', ref, error: errorJson(m instanceof Error ? m : new Error('not callable'), id) })
             return
           }
+          // the client is gone once the watch stops, or has waited its time out:
+          // an answer nobody will read must not hold the process busy, or pile up
+          // across reconnects
+          const abandon = new AbortController()
+          const gone = (): void => abandon.abort(w.calls.reason)
+          w.calls.addEventListener('abort', gone, { once: true })
+          const timer = callTimeout === Infinity ? undefined : setTimeout(() => abandon.abort(new Error('call timed out')), callTimeout)
           let answer: Promise<unknown>
           try {
-            // the client is gone once the watch stops: an answer nobody will read
-            // must not hold the process busy, or pile up across reconnects
-            answer = w.proc.call(m, { signal: w.calls })
+            answer = w.proc.call(m, { signal: abandon.signal })
           } catch (e) {
             answer = Promise.reject(e) // a gateway's call that throws at once still answers this id
           }
@@ -209,6 +226,8 @@ export function expose(reg: Exposable, transport: Transport, opts?: ExposeOpts):
           answer
             .finally(() => {
               callsInFlight--
+              clearTimeout(timer)
+              w.calls.removeEventListener('abort', gone)
             })
             .then(
               (value) => transport.send(encodeReply(ref, id, value)),

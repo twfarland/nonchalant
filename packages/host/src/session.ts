@@ -77,6 +77,7 @@ export interface SessionOpts {
   heartbeatMs: number
   maxCalls: number
   messageRate: RateLimit
+  callTimeout: number
 }
 
 /** Serve `session` on `ws` until it closes. Its cleanup is in `live` exactly while it runs. */
@@ -88,6 +89,7 @@ export function openSession(ws: WebSocket, session: Exposable, opts: SessionOpts
     maxWatches: opts.maxWatches,
     maxCalls: opts.maxCalls,
     messageRate: opts.messageRate,
+    callTimeout: opts.callTimeout,
   })
   const stopBeat = opts.heartbeatMs > 0 ? heartbeat(ws, opts.heartbeatMs) : undefined
   const cleanup = (): void => {

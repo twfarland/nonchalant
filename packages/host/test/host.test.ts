@@ -461,22 +461,25 @@ describe('node host hardening', () => {
     await host.close()
   })
 
-  it('caps a connection at 256 unanswered calls by default; the 257th raises with its id', async () => {
-    const waits: (() => void)[] = []
-    type HoldMsg = Call<{ type: 'hold' }, number> | Cast<{ type: 'release' }>
-    const hold: Proc<number, HoldMsg, void> = async function* (self) {
-      yield 0
-      for await (const msg of self) {
-        switch (msg.type) {
-          case 'hold':
-            waits.push(() => msg.reply(1))
-            break
-          case 'release':
-            for (const w of waits.splice(0)) w()
-            break
-        }
+  // answers every held call at the next release, all at once
+  type HoldMsg = Call<{ type: 'hold' }, number> | Cast<{ type: 'release' }>
+  const hold: Proc<number, HoldMsg, void> = async function* (self) {
+    let waits: (() => void)[] = []
+    yield 0
+    for await (const msg of self) {
+      switch (msg.type) {
+        case 'hold':
+          waits = [...waits, () => msg.reply(1)]
+          break
+        case 'release':
+          for (const w of waits) w()
+          waits = []
+          break
       }
     }
+  }
+
+  it('caps a connection at 256 unanswered calls by default; the 257th raises with its id', async () => {
     const host = await serve({ hold: define(hold) }, { messageRate: { max: 10_000, perMs: 1_000 } })
     const c = await rawSocket(host.url)
     c.send({ op: 'lookup', ref: 'r1', name: 'hold', v: 3 })
@@ -503,6 +506,24 @@ describe('node host hardening', () => {
     c.send({ op: 'call', ref: 'r1', id: 1, msg: { type: 'receipt', callId: 'y' } })
     await until(() => c.received.some((m) => m['op'] === 'reply'))
     expect(c.received.filter((m) => m['op'] !== 'yield')).toStrictEqual([{ op: 'reply', ref: 'r1', id: 1, value: expect.stringContaining('"y"') }])
+    c.ws.close()
+    await until(() => host.sessions() === 0)
+    await host.close()
+  })
+
+  it('callTimeoutMs raises for a call nobody answers, and frees its slot', async () => {
+    const host = await serve({ hold: define(hold) }, { callTimeoutMs: 30, maxCallsPerConnection: 1 })
+    const c = await rawSocket(host.url)
+    c.send({ op: 'lookup', ref: 'r1', name: 'hold', v: 3 })
+    c.send({ op: 'call', ref: 'r1', id: 1, msg: { type: 'hold' } })
+    await until(() => c.received.some((m) => m['op'] === 'raise'))
+    c.send({ op: 'call', ref: 'r1', id: 2, msg: { type: 'hold' } })
+    c.send({ op: 'cast', ref: 'r1', msg: { type: 'release' } })
+    await until(() => c.received.some((m) => m['op'] === 'reply'))
+    expect(c.received.filter((m) => m['op'] !== 'yield')).toStrictEqual([
+      { op: 'raise', ref: 'r1', error: { message: 'call timed out', id: 1 } },
+      { op: 'reply', ref: 'r1', id: 2, value: expect.anything() },
+    ])
     c.ws.close()
     await until(() => host.sessions() === 0)
     await host.close()

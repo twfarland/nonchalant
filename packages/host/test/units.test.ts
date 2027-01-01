@@ -24,6 +24,7 @@ describe('resolveLimits', () => {
       maxEntries: 10_000,
       maxCalls: 256,
       messageRate: { max: 200, perMs: 1_000, burst: 1_000 },
+      callTimeout: 60_000,
     })
   })
 
@@ -47,6 +48,9 @@ describe('resolveLimits', () => {
     expect(calls.maxCalls).toBe(0)
     expect(calls.messageRate).toBe(messageRate)
     expect(resolveLimits({ maxCallsPerConnection: Infinity }).maxCalls).toBe(Infinity)
+    expect(resolveLimits(undefined).callTimeout).toBe(60_000)
+    expect(resolveLimits({ callTimeoutMs: 5 }).callTimeout).toBe(5)
+    expect(resolveLimits({ callTimeoutMs: Infinity }).callTimeout).toBe(Infinity)
   })
 
   const refusals: [name: string, opts: Parameters<typeof resolveLimits>[0], names: string][] = [
@@ -67,6 +71,9 @@ describe('resolveLimits', () => {
     ['NaN call cap', { maxCallsPerConnection: Number.NaN }, 'maxCallsPerConnection'],
     ['zero message window', { messageRate: { max: 1, perMs: 0 } }, 'messageRate'],
     ['negative message burst', { messageRate: { max: 1, perMs: 1, burst: -1 } }, 'messageRate'],
+    ['zero call timeout', { callTimeoutMs: 0 }, 'callTimeoutMs'],
+    ['NaN call timeout', { callTimeoutMs: Number.NaN }, 'callTimeoutMs'],
+    ['call timeout past a timer', { callTimeoutMs: 2 ** 31 }, 'callTimeoutMs'],
   ]
   for (const [name, opts, names] of refusals)
     it(`refuses a ${name}, naming ${names}`, () => {

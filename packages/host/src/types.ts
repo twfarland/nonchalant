@@ -96,6 +96,15 @@ export interface ServeOpts<S extends { [K in keyof S]: Definition<unknown, unkno
    */
   messageRate?: RateLimit
   /**
+   * How long (ms) a call may wait for its answer; past it the call raises
+   * `call timed out` with its id and is abandoned, freeing its slot under
+   * `maxCallsPerConnection`. The process's own work goes on. Bounds a body
+   * that never replies, such as a cast member sent as a call to a name with
+   * no `calls` declared. Default 60 s; `Infinity` for a call that waits on a
+   * person.
+   */
+  callTimeoutMs?: number
+  /**
    * Ping each socket at this interval (ms) and terminate it after a missed
    * pong, so half-open connections release their watches. Default 30 s; 0 disables.
    */

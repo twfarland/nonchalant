@@ -148,7 +148,10 @@ These are part of the contract (docs/PROTOCOL.md states them in prose):
   every cast and call spends a token, whether or not its ref is watched): past
   it a cast is dropped and a call raises with its id (`session-limits.json`).
   It can also cap a connection's calls delivered and not yet answered
-  (`maxCalls`): one past the cap raises with its id.
+  (`maxCalls`): one past the cap raises with its id. And it can bound how
+  long a call waits (`callTimeout`): a call still unanswered then raises
+  `call timed out` with its id and is abandoned as on `exit`, so a body that
+  never replies cannot hold the caller or its slot.
 - **Before lookup, after exit.** A cast to a ref that is not watched is dropped
   silently; a call to one raises with its id; an exit for one does nothing.
   The reference client sends exit when a `done` ends a ref it holds, in case
