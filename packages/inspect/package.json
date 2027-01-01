@@ -1,6 +1,6 @@
 {
   "name": "@nonchalant/inspect",
-  "version": "0.0.0",
+  "version": "0.1.0-alpha.1",
   "private": true,
   "description": "A process inspector for nonchalant: the process tree, a timeline of messages, yields and patches, and time travel.",
   "license": "MIT",

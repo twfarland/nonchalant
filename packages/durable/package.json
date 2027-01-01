@@ -1,6 +1,6 @@
 {
   "name": "@nonchalant/durable",
-  "version": "0.0.0",
+  "version": "0.1.0-alpha.1",
   "private": true,
   "description": "Durable processes for nonchalant: a message journal, an effect journal, and a Store port.",
   "license": "MIT",

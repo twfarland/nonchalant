@@ -1,6 +1,6 @@
 {
   "name": "@nonchalant/dom",
-  "version": "0.0.0",
+  "version": "0.1.0-alpha.1",
   "private": true,
   "description": "The DOM sink for nonchalant: h(), tag constructors, and mount().",
   "license": "MIT",

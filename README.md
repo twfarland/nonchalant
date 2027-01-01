@@ -298,7 +298,7 @@ pnpm build:site  # the static site, as GitHub Pages publishes it
 | package | contents |
 |---|---|
 | `@nonchalant/core` | `Process`, `spawn`, `derive`, the registry, `reconcile`, the reactive graph, and the optional `cell` and `reducer` sugar. Zero dependencies, no DOM. |
-| `@nonchalant/durable` | `durable(proc)`: the message journal, the effect journal, durable calls, and the `Store` port. Isomorphic; ships the in-memory adapter. |
+| `@nonchalant/durable` | `durable(proc, { store, key, seed })`: the message journal, the effect journal, durable calls, and the `Store` port. Isomorphic; ships the in-memory adapter. |
 | `@nonchalant/host` | the Node WebSocket host: handshake authorization, origin policy, per-connection registry scoping, and connection limits. |
 | `@nonchalant/wire` | the protocol, codec, transports (WebSocket, worker port, BroadcastChannel, in-memory), `connect`. Isomorphic. |
 | `@nonchalant/dom` | tag constructors, `h()`, the DOM sink, keyed reconciliation, `mount`. |
@@ -307,7 +307,8 @@ pnpm build:site  # the static site, as GitHub Pages publishes it
 
 - The push-pull propagation core is ported from
   [alien-signals](https://github.com/stackblitz/alien-signals) by Johnson Chu
-  (MIT). Nonchalant adds path-aware updates without changing the ported layer.
+  (MIT; see [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)). Nonchalant adds
+  path-aware updates without changing the ported layer.
 - [Crank.js](https://crank.js.org) demonstrated how generator components can
   manage local state. Nonchalant combines that approach with live bindings, a
   mailbox, and a wire protocol instead of virtual DOM rerenders.
