@@ -17,13 +17,13 @@ export type Reducer<T, In> = (state: T, msg: In) => T
 /**
  * A process from an initial state and a reducer. `init` runs once per start
  * (again on an `on-crash` restart) with the spawn args; under `durable` the
- * restored snapshot replaces it. The process is named after `reduce`, which is
+ * wrapper's seed replaces it (pass `seed: init` to start from the same place). The process is named after `reduce`, which is
  * what the inspector and `onProcessError` show, so give it a name.
  */
 export function reducer<T, In, A = void>(init: (args: A) => T, reduce: Reducer<T, In>): Proc<T, In, A> {
   // the third parameter is durable's handle, typed structurally so core never imports durable
-  const proc = async function* (self: Self<In>, args: A, d?: { readonly restored: T | undefined }) {
-    let state = d?.restored ?? init(args)
+  const proc = async function* (self: Self<In>, args: A, d?: { readonly seed: T }) {
+    let state = d === undefined ? init(args) : d.seed
     yield state
     for await (const msg of self) {
       const next = reduce(state, msg)

@@ -25,8 +25,12 @@ import type { DeadLetter, Logged, Store, StepRecord, TransactionalStore } from '
 import { nextAttempt, plainly, recall, restore } from './replay.ts'
 
 export interface Durable<T> {
-  /** The last committed state (migrated to the current version), or undefined on a first activation. Start from it. */
-  readonly restored: T | undefined
+  /**
+   * The state to start from: the last committed state (migrated to the
+   * current version), or the `seed` option's value when nothing is committed
+   * yet. The body needn't know which.
+   */
+  readonly seed: T
   /**
    * Run an effect and record its result. Execution is at-least-once — an
    * effect in flight when the process dies runs again — and recording is
@@ -68,6 +72,8 @@ export interface DurableOpts<T, Args, S extends Store = Store> {
   store: S
   /** The storage identity of this instance — usually the registry lookup args. */
   key: (args: Args) => string
+  /** The state a key starts from before anything is committed for it: a value, or one made from the lookup args. */
+  seed: NoInfer<T | ((args: Args) => T)>
   /** Wall clock, for `sleep`. Injected so tests do not wait. Default `Date.now`. */
   now?: () => number
   /** The snapshot schema version this code writes. Default 0. */
@@ -155,7 +161,7 @@ export function durable<T extends Json, In extends Json | DurableCall, Args>(
   proc: (self: Self<In>, args: Args, durable: DurableTx<T, unknown>) => AsyncGenerator<T>,
   opts: DurableOpts<T, Args>,
 ): Proc<T, In, Args> {
-  const { store, now = Date.now, version = 0, migrate, maxAttempts = Infinity, redeliverAfter = 30_000, maxReclaims = 3 } = opts
+  const { store, seed, now = Date.now, version = 0, migrate, maxAttempts = Infinity, redeliverAfter = 30_000, maxReclaims = 3 } = opts
   const transactional = 'stepTx' in store ? (store as TransactionalStore<unknown>) : undefined
 
   return async function* (self: Self<In>, args: Args): AsyncGenerator<T> {
@@ -489,7 +495,7 @@ export function durable<T extends Json, In extends Json | DurableCall, Args>(
       }
 
       const ctx: DurableTx<T, unknown> = {
-        restored: latest,
+        seed: latest !== undefined ? latest : typeof seed === 'function' ? (seed as (args: Args) => T)(args) : seed,
         step: (name, fn) => step(name, fn),
         call: (name, fn) => step(name, fn),
         local,

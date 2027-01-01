@@ -9,7 +9,7 @@ import { durable, memoryStore, type Store } from '@nonchalant/durable'
 import { stubModel } from '../agent/llm.ts'
 import { approvals, search } from '../agent/tools.ts'
 import {
-  budget, researcher, supervisor, writer,
+  budget, idleWorker, initialPipeline, researcher, supervisor, writer,
   type Crew, type Pipeline, type PipelineMsg, type Shared,
 } from './agents.ts'
 
@@ -34,13 +34,13 @@ const crew = (limit = 10_000) => {
   const key = (a: { id: string }): string => a.id
 
   const workers: Crew = {
-    researcher: spawn(durable(researcher, { store: stores.researcher, key }), { ...shared, id: 'researcher' }),
-    writer: spawn(durable(writer, { store: stores.writer, key }), { ...shared, id: 'writer' }),
+    researcher: spawn(durable(researcher, { store: stores.researcher, key, seed: idleWorker }), { ...shared, id: 'researcher' }),
+    writer: spawn(durable(writer, { store: stores.writer, key, seed: idleWorker }), { ...shared, id: 'writer' }),
     approvals: tools.lookup('approvals'),
   }
 
   const boss = (store: Store = stores.boss): Process<Pipeline | undefined, PipelineMsg> =>
-    spawn(durable(supervisor, { store, key }), { ...workers, id: 'boss' })
+    spawn(durable(supervisor, { store, key, seed: initialPipeline }), { ...workers, id: 'boss' })
 
   return {
     ...workers,

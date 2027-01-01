@@ -11,7 +11,7 @@ import { spawn } from '@nonchalant/core'
 import type { Call, Cast, Json, Process } from '@nonchalant/core'
 import { durable, memoryStore, memoryTxStore, type DurableCall, type DurableOpts, type DurableProc, type DurableTxProc, type MemoryTx, type MemoryTxStore, type TransactionalStore } from '../src/index.ts'
 import { settle } from './rig.ts'
-import { RECORDS, emptyLedger, job, ledger, refOf, tallyOf, type Clock, type JobArgs, type JobMsg, type JobState, type LedgerMsg, type LedgerState } from '../../../examples/job/job.ts'
+import { RECORDS, emptyLedger, idleJob, job, ledger, refOf, tallyOf, type Clock, type JobArgs, type JobMsg, type JobState, type LedgerMsg, type LedgerState } from '../../../examples/job/job.ts'
 
 const KEY = 'k'
 
@@ -25,6 +25,8 @@ interface Scenario<T extends Json, M extends Json | DurableCall, A> {
   writes: number
   proc: DurableTxProc<T, M, A, MemoryTx>
   args: (world: World) => A
+  /** The state the process starts from before anything is committed. */
+  seed: T
   opts?: Partial<DurableOpts<T, A>>
   /** Casts the outside sends, each distinct; one not journaled is sent again to the next activation. */
   casts: M[]
@@ -184,7 +186,7 @@ async function drive<T extends Json, M extends Json | DurableCall, A>(s: Scenari
     step: (name, fn) => d.step(name, (key) => (j.ran(key), fn(key))),
     call: (name, fn) => d.call(name, (key) => (j.ran(key), fn(key))),
   })
-  const run = durable(proc, { key: () => KEY, ...s.opts, store: j.store })
+  const run = durable(proc, { key: () => KEY, ...s.opts, seed: s.seed, store: j.store })
 
   const answered = new Map<string, unknown>()
   const asked = new Set<string>() // a caller that has asked once keeps asking, once per activation, until it hears back
@@ -263,7 +265,7 @@ type Order = Cast<{ type: 'order'; id: number; n: number }>
 type Sum = { done: string[]; total: number }
 
 const workflow: DurableProc<Sum, Order, void> = async function* (self, _args, d) {
-  let s: Sum = d.restored ?? { done: [], total: 0 }
+  let s = d.seed
   yield s
   for await (const msg of self) {
     const charged = await d.step('charge', () => msg.n * 2)
@@ -282,7 +284,7 @@ type Vault = { reserved: number; receipts: string[] }
 type VaultMsg = Call<{ type: 'reserve'; amount: number; callId: string }, string>
 
 const vault: DurableProc<Vault, VaultMsg, void> = async function* (self, _args, d) {
-  let s: Vault = d.restored ?? { reserved: 0, receipts: [] }
+  let s = d.seed
   yield s
   for await (const msg of self) {
     const receipt = await d.step('reserve', (key) => `receipt-${key}`)
@@ -294,7 +296,7 @@ const vault: DurableProc<Vault, VaultMsg, void> = async function* (self, _args, 
 
 type Add = Cast<{ type: 'add'; id: number; n: number }>
 const adder: DurableProc<{ total: number }, Add, void> = async function* (self, _args, d) {
-  let s = d.restored ?? { total: 0 }
+  let s = d.seed
   yield s
   for await (const msg of self) {
     const n = await d.step('read', () => msg.n)
@@ -331,7 +333,7 @@ type Note = Call<{ type: 'note'; id: string; callId: string }, number>
 type Pay = Cast<{ type: 'pay'; id: string; amount: number }>
 
 const notes: DurableProc<string[], Note, void> = async function* (self, _args, d) {
-  let s = d.restored ?? []
+  let s = d.seed
   yield s
   for await (const msg of self) {
     s = [...s, msg.id]
@@ -342,7 +344,7 @@ const notes: DurableProc<string[], Note, void> = async function* (self, _args, d
 
 /** Debits a local row, then tells another durable process under the notify step's callId. */
 const payer: DurableTxProc<{ paid: string[] }, Pay, { notes: Process<string[] | undefined, Note> }, MemoryTx> = async function* (self, { notes }, d) {
-  let s = d.restored ?? { paid: [] }
+  let s = d.seed
   yield s
   for await (const msg of self) {
     await d.local('debit', (tx) => {
@@ -357,7 +359,7 @@ const payer: DurableTxProc<{ paid: string[] }, Pay, { notes: Process<string[] | 
 }
 
 const notesWorld = (): World => {
-  const rx = spawn(durable(notes, { store: memoryStore(), key: () => 'notes' }), undefined)
+  const rx = spawn(durable(notes, { store: memoryStore(), key: () => 'notes', seed: [] }), undefined)
   return { notes: rx, dispose: () => rx[Symbol.dispose]() }
 }
 
@@ -367,6 +369,7 @@ describe('crash-point enumeration', () => {
     writes: 12,
     proc: payer,
     args: (w) => ({ notes: w.notes! }),
+    seed: { paid: [] },
     casts: [1, 2, 3].map((n): Pay => ({ type: 'pay', id: `p${n}`, amount: n })),
     calls: [],
     // every write applied once, and the receiver told of each once
@@ -379,6 +382,7 @@ describe('crash-point enumeration', () => {
     writes: 15,
     proc: workflow,
     args: () => undefined,
+    seed: { done: [], total: 0 },
     opts: { now: clockwork },
     casts: [1, 2, 3].map((id): Order => ({ type: 'order', id, n: id })),
     calls: [],
@@ -390,6 +394,7 @@ describe('crash-point enumeration', () => {
     writes: 9,
     proc: vault,
     args: () => undefined,
+    seed: { reserved: 0, receipts: [] },
     casts: [],
     calls: [3, 5, 7].map((amount, i) => ({ msg: { type: 'reserve', amount, callId: `order-${i}` } as VaultMsg })),
     observe: (s) => s ?? null,
@@ -400,6 +405,7 @@ describe('crash-point enumeration', () => {
     writes: 10,
     proc: adder,
     args: () => undefined,
+    seed: { total: 0 },
     opts: { maxAttempts: 2 },
     casts: [2, -1, 5].map((n, id): Add => ({ type: 'add', id, n })),
     calls: [],
@@ -411,6 +417,7 @@ describe('crash-point enumeration', () => {
     writes: 42,
     proc: job,
     args: (w) => ({ id: 'import', site: { clock: prompt, ledger: w.ledger! } }),
+    seed: idleJob,
     casts: [{ type: 'start' }],
     calls: [{ msg: { type: 'decide', ok: true, callId: 'gate-1', reply: () => {} }, when: (s) => s?.status === 'waiting' }],
     observe: (s, w) => {

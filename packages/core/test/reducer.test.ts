@@ -79,12 +79,12 @@ describe('reducer', () => {
     p[Symbol.dispose]()
   })
 
-  it('starts from a restored snapshot when one is passed, and skips init', async () => {
+  it('starts from the state durable hands it, and skips init', async () => {
     const init = vi.fn(() => ({ n: 0, label: 'count' }))
     const proc = reducer(init, count) as unknown as (
-      self: ReturnType<typeof channel<Msg>>, args: void, d: { restored: Count | undefined },
+      self: ReturnType<typeof channel<Msg>>, args: void, d: { seed: Count },
     ) => AsyncGenerator<Count>
-    const it = proc(channel<Msg>(), undefined, { restored: { n: 42, label: 'saved' } })
+    const it = proc(channel<Msg>(), undefined, { seed: { n: 42, label: 'saved' } })
     expect((await it.next()).value).toStrictEqual({ n: 42, label: 'saved' })
     expect(init).not.toHaveBeenCalled()
     await it.return(undefined)

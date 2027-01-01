@@ -88,7 +88,7 @@
 <h2>Disconnect the client</h2>
 <p>The job keeps running, because nothing about it depends on the page: the worker's registry keeps it while the worker lives, and its scheduler resumes it after a restart. The page's view goes <code>stale</code> and keeps the last state it received (the attempt counts beside the rows still move, because the page reads the destination directly). On reconnect the client looks the job up again. The host answers with a full snapshot, which is diffed against the retained value, so only the rows that changed are touched. The approve buttons are disabled while stale: a <code>call</code> made while disconnected rejects at once rather than disappear.</p>
 <pre><code><span class="c">// the worker: a registry, the durable job in it, served over the cable</span>
-<span class="k">const</span> run = durable(job, { store, key: (a: { id: string }) =&gt; a.id, redeliverAfter: <span class="s">3000</span> })
+<span class="k">const</span> run = durable(job, { store, key: (a: { id: string }) =&gt; a.id, seed: idleJob, redeliverAfter: <span class="s">3000</span> })
 <span class="k">const</span> reg = registry({ job: define&lt;JobState, JobMsg, { id: string }&gt;((self, args) =&gt; run(self, { ...args, site })) })
 scheduler({ store, wake: (id) =&gt; reg.lookup(<span class="s">'job'</span>, { id }) })   <span class="c">// resumes overdue work at boot</span>
 expose({ lookup: reg.lookup, principal: <span class="s">'reader'</span> }, cable.host)

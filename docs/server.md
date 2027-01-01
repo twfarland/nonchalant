@@ -60,7 +60,7 @@ type OrderMsg =
 declare const payments: { charge(amount: number, opts: { key: string }): Promise<{ amount: number }> }
 
 const order: DurableProc<Order, OrderMsg, { id: string }> = async function* (self, _args, d) {
-  let s: Order = d.restored ?? { status: 'open', total: 0, charged: 0 }   // the last committed state
+  let s = d.seed                                          // the last committed state, or the seed
   yield s
   for await (const msg of self) {
     switch (msg.type) {
@@ -96,7 +96,11 @@ import { define, registry } from '@nonchalant/core'
 import { durable, memoryStore } from '@nonchalant/durable'
 
 const orders = registry({
-  order: define(durable(order, { store: memoryStore(), key: (a: { id: string }) => a.id })),
+  order: define(durable(order, {
+    store: memoryStore(),
+    key: (a: { id: string }) => a.id,
+    seed: { status: 'open', total: 0, charged: 0 },        // where a new order starts
+  })),
 })
 ```
 
@@ -108,8 +112,10 @@ snapshot and delivers the message that was in progress a second time. That
 one choice explains the five habits a durable body keeps, which an ordinary
 process can ignore:
 
-- **Start from `d.restored`.** Only what the process yields survives. A local
-  variable that isn't part of the yielded state starts over after a restart.
+- **Start from `d.seed`.** It is the last committed state, or the `seed`
+  option when the key has never committed, and the body needn't know which.
+  Only what the process yields survives: a local variable that isn't part of
+  the yielded state starts over after a restart.
 - **Put every side effect in a `step`,** and hand its idempotency key to the
   service it calls. Code outside a step runs again on replay.
 - **Keep the steps of one message in the same order.** Replay pairs results
@@ -208,6 +214,7 @@ const orderDef = define(
   durable(order, {
     store: memoryStore(),
     key: (a: { id: string }) => a.id,
+    seed: { status: 'open', total: 0, charged: 0 },
     maxAttempts: 3,
     onPoison: (key, dead) => console.error(`gave up on ${key} #${dead.seq}: ${dead.error}`),
   }),
@@ -247,13 +254,14 @@ declare const orderV1: DurableProc<OrderV1, OrderMsg, { id: string }>
 durable(orderV1, {
   store: memoryStore(),
   key: (a: { id: string }) => a.id,
+  seed: { status: 'open', total: 0, charged: 0, currency: 'EUR' },
   version: 1,
   migrate: (old, from): OrderV1 =>
     from === 0 ? { ...(old as Order), currency: 'EUR' } : (old as OrderV1),   // version 0 meant EUR
 })
 ```
 
-`migrate` runs once on activation, before the process sees `d.restored`, and
+`migrate` runs once on activation, before the process sees `d.seed`, and
 the next commit stores the result under the new version. A snapshot from
 another version with no `migrate` refuses to start rather than be misread.
 
@@ -324,6 +332,7 @@ import type { DurableProc } from '@nonchalant/durable'
 type Order = { status: 'open' | 'charged' | 'shipped'; total: number; charged: number }
 type OrderMsg = Cast<{ type: 'add'; price: number }> | Cast<{ type: 'checkout' }>
 declare const order: DurableProc<Order, OrderMsg, { id: string }>
+declare const fresh: Order
 -->
 ```ts
 import { define, registry } from '@nonchalant/core'
@@ -331,7 +340,7 @@ import { durable, memoryStore, scheduler } from '@nonchalant/durable'
 
 const store = memoryStore()
 const orders = registry({
-  order: define(durable(order, { store, key: (a: { id: string }) => a.id }), { evict: 60_000 }),
+  order: define(durable(order, { store, key: (a: { id: string }) => a.id, seed: fresh }), { evict: 60_000 }),
 })
 
 // every second: ask the store which keys are due, and look each one up
@@ -528,14 +537,16 @@ epoch is refused before `fn` runs:
 <!-- ts-prelude
 import type { Cast } from '@nonchalant/core'
 import type { DatabaseSync } from 'node:sqlite'
-import type { DurableTxProc } from '@nonchalant/durable'
+import type { DurableTxProc, TransactionalStore } from '@nonchalant/durable'
+import { durable } from '@nonchalant/durable'
+declare const store: TransactionalStore<DatabaseSync>
 -->
 ```ts
 type Item = { id: string; status: 'pending' | 'approved' }
 type ItemMsg = Cast<{ type: 'approve' }>
 
 const item: DurableTxProc<Item, ItemMsg, { id: string }, DatabaseSync> = async function* (self, { id }, d) {
-  let s: Item = d.restored ?? { id, status: 'pending' }
+  let s = d.seed
   yield s
   for await (const msg of self) {
     switch (msg.type) {
@@ -552,6 +563,12 @@ const item: DurableTxProc<Item, ItemMsg, { id: string }, DatabaseSync> = async f
     yield s
   }
 }
+
+const items = durable(item, {
+  store,
+  key: (a: { id: string }) => a.id,
+  seed: ({ id }) => ({ id, status: 'pending' }),           // a seed can be made from the args
+})
 ```
 
 `d.local` exists only on a `DurableTxProc<T, In, Args, Tx>`. Its store must

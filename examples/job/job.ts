@@ -212,7 +212,7 @@ export const gated = (s: JobState | undefined): string[] => s?.items.filter((ite
 export type JobArgs = { id: string; site: Site }
 
 export const job: DurableProc<JobState, JobMsg, JobArgs> = async function* (self, { site }, d) {
-  let s: JobState = d.restored ?? idleJob // the last committed state, not the last one anybody saw
+  let s = d.seed // the last committed state, not the last one anybody saw
   yield s
 
   for await (const msg of self) {

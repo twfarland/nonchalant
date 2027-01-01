@@ -14,7 +14,7 @@ import type { Process, VNode } from '@nonchalant/core'
 import { durable, memoryStore } from '@nonchalant/durable'
 import { mount } from '@nonchalant/dom'
 import { button, div, h2, input, li, span, ul } from '@nonchalant/dom/tags'
-import { agent, type AgentArgs, type AgentMsg, type AgentState, type Tools } from './agent.ts'
+import { agent, initialAgent, type AgentArgs, type AgentMsg, type AgentState, type Tools } from './agent.ts'
 import { claudeModel } from './claude.ts'
 import { stubModel, type Model } from './llm.ts'
 import { openAiModel } from './openai.ts'
@@ -66,7 +66,7 @@ const tools: Tools = {
 // in a browser the journal is a Map; on a server it is Postgres, and the
 // process above it does not change
 const store = memoryStore()
-const run = durable(agent, { store, key: (args: AgentArgs) => args.id })
+const run = durable(agent, { store, key: (args: AgentArgs) => args.id, seed: initialAgent })
 
 const brain = registry({
   agent: define<AgentState, AgentMsg, { id: string }>((self, args) =>

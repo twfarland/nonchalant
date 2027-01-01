@@ -7,7 +7,7 @@ import { describe, it, expect } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { spawn } from '@nonchalant/core'
 import { durable, memoryStore } from '@nonchalant/durable'
-import { agent, SPECS, type Tools } from './agent.ts'
+import { agent, initialAgent, SPECS, type Tools } from './agent.ts'
 import { ANTHROPIC_VERSION, CLAUDE_MODEL, claudeModel } from './claude.ts'
 import { events, readTranscript, words, type Fetch } from './http.ts'
 import type { Model } from './llm.ts'
@@ -300,7 +300,7 @@ describe('a real adapter in the agent loop', () => {
     }
   }
   const run = (id: string, model: Model, tools: Tools) =>
-    spawn(durable(agent, { store: memoryStore(), key: (a: { id: string }) => a.id }), { id, model, tools })
+    spawn(durable(agent, { store: memoryStore(), key: (a: { id: string }) => a.id, seed: initialAgent }), { id, model, tools })
 
   it('calls the tool Claude chose, then streams the answer into state', async () => {
     const tools = kit()

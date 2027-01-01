@@ -49,11 +49,11 @@
 
   <p>Losing a chat room when the server restarts may be fine. Losing an order halfway through checkout is not. <code>@nonchalant/durable</code> wraps a process so it can recover, and <code>durable(proc, options)</code> returns an ordinary process, so it can be registered, reached over a connection, and bound to a view like any other. Everything that reads it stays the same.</p>
 
-  <p>The body keeps its familiar shape, with a few habits added. Recovery doesn't resume a paused generator; it starts the generator again from the last saved state and redelivers the message that was in progress. So the body starts from <code>d.restored</code>, runs its side effects through <code>d.step</code>, and keeps each message's steps in a stable order so they can be matched up on replay. Anything held only in a local variable, and never yielded, is gone after a restart.</p>
+  <p>The body keeps its familiar shape, with a few habits added. Recovery doesn't resume a paused generator; it starts the generator again from the last saved state and redelivers the message that was in progress. So the body starts from <code>d.seed</code>, which is the last saved state or, for a key that has never saved, the <code>seed</code> you gave the wrapper, runs its side effects through <code>d.step</code>, and keeps each message's steps in a stable order so they can be matched up on replay. Anything held only in a local variable, and never yielded, is gone after a restart.</p>
 
 <pre><code data-ts>
 const order: DurableProc&lt;Order, OrderMsg, { id: string }&gt; = async function* (self, _args, d) {
-  let s: Order = d.restored ?? { status: 'open', total: 0, charged: 0 }   // the last saved state
+  let s = d.seed                                          // the last saved state, or the seed
   yield s
   for await (const msg of self) {
     switch (msg.type) {
@@ -72,7 +72,11 @@ const order: DurableProc&lt;Order, OrderMsg, { id: string }&gt; = async function
 }
 
 const orders = registry({
-  order: define(durable(order, { store, key: (a: { id: string }) =&gt; a.id })),
+  order: define(durable(order, {
+    store,
+    key: (a: { id: string }) =&gt; a.id,
+    seed: { status: 'open', total: 0, charged: 0 },
+  })),
 })
 </code></pre>
 

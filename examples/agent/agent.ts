@@ -62,7 +62,7 @@ async function callTool(tools: Tools, tool: string, args: string): Promise<strin
 }
 
 export const agent: DurableProc<AgentState, AgentMsg, AgentArgs> = async function* (self, { model, tools }, d) {
-  let s: AgentState = d.restored ?? initialAgent
+  let s = d.seed
   yield s
 
   for await (const msg of self) {

@@ -11,7 +11,7 @@ import { button, div, h2, input, li, span, ul } from '@nonchalant/dom/tags'
 import { stubModel } from '../agent/llm.ts'
 import { approvals, search } from '../agent/tools.ts'
 import {
-  budget, researcher, supervisor, writer,
+  budget, idleWorker, initialPipeline, researcher, supervisor, writer,
   type BudgetMsg, type BudgetState, type Crew, type Pipeline, type PipelineMsg, type Shared,
   type Stage, type WorkerState,
 } from './agents.ts'
@@ -29,8 +29,8 @@ const shared: Shared = {
 
 const key = (args: { id: string }): string => args.id
 const crew: Crew = {
-  researcher: spawn(durable(researcher, { store: memoryStore(), key }), { ...shared, id: 'researcher' }),
-  writer: spawn(durable(writer, { store: memoryStore(), key }), { ...shared, id: 'writer' }),
+  researcher: spawn(durable(researcher, { store: memoryStore(), key, seed: idleWorker }), { ...shared, id: 'researcher' }),
+  writer: spawn(durable(writer, { store: memoryStore(), key, seed: idleWorker }), { ...shared, id: 'writer' }),
   approvals: tools.lookup('approvals'),
 }
 
@@ -38,7 +38,7 @@ const crew: Crew = {
 const bossStore = memoryStore()
 const desk = registry({
   boss: define<Pipeline, PipelineMsg, { id: string }>((self, args) =>
-    durable(supervisor, { store: bossStore, key })(self, { ...crew, ...args })),
+    durable(supervisor, { store: bossStore, key, seed: initialPipeline })(self, { ...crew, ...args })),
 })
 
 const generation = cell(0)

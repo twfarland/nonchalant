@@ -11,7 +11,7 @@ import type { Process, VNode } from '@nonchalant/core'
 import { durable, memoryStore } from '@nonchalant/durable'
 import { mount } from '@nonchalant/dom'
 import { button, div, input, li, span, ul } from '@nonchalant/dom/tags'
-import { agent, type AgentArgs, type AgentMsg, type AgentState, type Tools } from '../../examples/agent/agent.ts'
+import { agent, initialAgent, type AgentArgs, type AgentMsg, type AgentState, type Tools } from '../../examples/agent/agent.ts'
 import { stubModel } from '../../examples/agent/llm.ts'
 import { approvals, calc, search } from '../../examples/agent/tools.ts'
 
@@ -21,7 +21,7 @@ export function run(host: Element): Disposable {
   const kit = registry({ search: define(search), calc: define(calc), approvals: define(approvals) })
   const tools: Tools = { search: kit.lookup('search'), calc: kit.lookup('calc'), approvals: kit.lookup('approvals') }
 
-  const loop = durable(agent, { store: memoryStore(), key: (args: AgentArgs) => args.id })
+  const loop = durable(agent, { store: memoryStore(), key: (args: AgentArgs) => args.id, seed: initialAgent })
   const brain = registry({
     agent: define<AgentState, AgentMsg, { id: string }>((self, args) =>
       loop(self, { ...args, model: stubModel({ latency: 220 }), tools })),

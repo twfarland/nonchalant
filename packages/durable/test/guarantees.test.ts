@@ -11,9 +11,11 @@ import { settle } from './rig.ts'
 type Msg = Cast<{ type: 'add'; n: number }>
 type Sum = { total: number }
 
+const zero: Sum = { total: 0 }
+
 /** Adds `n`, and throws on a negative one — the malformed message. */
 const adder: DurableProc<Sum, Msg, void> = async function* (self, _args, d) {
-  let s: Sum = d.restored ?? { total: 0 }
+  let s = d.seed
   yield s
   for await (const msg of self) {
     switch (msg.type) {
@@ -32,7 +34,7 @@ describe('a message that keeps crashing the process', () => {
   it('is dead-lettered after maxAttempts and the key moves past it', async () => {
     const store = memoryStore()
     const poisoned: [string, DeadLetter][] = []
-    const opts = { store, key: (): string => 'sum', maxAttempts: 3, onPoison: (key: string, dead: DeadLetter) => void poisoned.push([key, dead]) }
+    const opts = { store, key: (): string => 'sum', seed: zero, maxAttempts: 3, onPoison: (key: string, dead: DeadLetter) => void poisoned.push([key, dead]) }
 
     const p = spawn(durable(adder, opts), undefined, { restart: 'on-crash', maxRestarts: 5 })
     p.cast({ type: 'add', n: 2 })
@@ -49,7 +51,7 @@ describe('a message that keeps crashing the process', () => {
 
   it('counts attempts across activations, not just restarts', async () => {
     const store = memoryStore()
-    const opts = { store, key: (): string => 'sum2', maxAttempts: 2 }
+    const opts = { store, key: (): string => 'sum2', seed: zero, maxAttempts: 2 }
 
     const first = spawn(durable(adder, opts), undefined)
     first.cast({ type: 'add', n: -3 })
@@ -74,7 +76,7 @@ describe('a message that keeps crashing the process', () => {
 
   it('without maxAttempts, is retried on every activation', async () => {
     const store = memoryStore()
-    const opts = { store, key: (): string => 'sum3' }
+    const opts = { store, key: (): string => 'sum3', seed: zero }
     for (let i = 0; i < 3; i++) {
       const p = spawn(durable(adder, opts), undefined)
       if (i === 0) p.cast({ type: 'add', n: -1 })
@@ -93,7 +95,7 @@ describe('a message that keeps crashing the process', () => {
       if (refuse) throw new Error('disk full')
       return store.commit(...a)
     } }
-    const opts = { store: flaky, key: (): string => 'sum4', maxAttempts: 1 }
+    const opts = { store: flaky, key: (): string => 'sum4', seed: zero, maxAttempts: 1 }
 
     const p = spawn(durable(adder, opts), undefined)
     p.cast({ type: 'add', n: 1 })
@@ -117,7 +119,7 @@ describe('two activations of one key', () => {
   it('the later load wins the log; the earlier, refused a cast, claims it back and journals it, losing nothing', async () => {
     const store = memoryStore()
     const lost: Json[] = []
-    const opts = { store, key: (): string => 'shared', onLost: (_: string, msg: Json) => void lost.push(msg) }
+    const opts = { store, key: (): string => 'shared', seed: zero, onLost: (_: string, msg: Json) => void lost.push(msg) }
 
     const older = spawn(durable(adder, opts), undefined)
     older.cast({ type: 'add', n: 1 })
@@ -146,7 +148,7 @@ describe('two activations of one key', () => {
   it('with maxReclaims 0 the earlier stops at its next write, changes nothing, and hands the cast to onLost', async () => {
     const store = memoryStore()
     const lost: Json[] = []
-    const opts = { store, key: (): string => 'shared0', maxReclaims: 0, onLost: (_: string, msg: Json) => void lost.push(msg) }
+    const opts = { store, key: (): string => 'shared0', seed: zero, maxReclaims: 0, onLost: (_: string, msg: Json) => void lost.push(msg) }
 
     const older = spawn(durable(adder, opts), undefined)
     older.cast({ type: 'add', n: 1 })
@@ -186,8 +188,9 @@ describe('two activations of one key', () => {
 
 describe('a snapshot committed by older code', () => {
   type V1 = { count: number }
+  const fresh: V1 = { count: 0 }
   const counter: DurableProc<V1, Msg, void> = async function* (self, _args, d) {
-    let s = d.restored ?? { count: 0 }
+    let s = d.seed
     yield s
     for await (const msg of self) {
       switch (msg.type) {
@@ -201,7 +204,7 @@ describe('a snapshot committed by older code', () => {
 
   it('is migrated on load and committed under the new version', async () => {
     const store = memoryStore()
-    const old = spawn(durable(adder, { store, key: (): string => 'c' }), undefined)
+    const old = spawn(durable(adder, { store, key: (): string => 'c', seed: zero }), undefined)
     old.cast({ type: 'add', n: 3 })
     await settle()
     old[Symbol.dispose]()
@@ -211,7 +214,7 @@ describe('a snapshot committed by older code', () => {
       froms.push(from)
       return { count: (was as Sum).total }
     }
-    const next = spawn(durable(counter, { store, key: (): string => 'c', version: 1, migrate }), undefined)
+    const next = spawn(durable(counter, { store, key: (): string => 'c', seed: fresh, version: 1, migrate }), undefined)
     await settle()
     expect(next()).toStrictEqual({ count: 3 })
     next.cast({ type: 'add', n: 1 })
@@ -224,12 +227,12 @@ describe('a snapshot committed by older code', () => {
 
   it('without a migrate, refuses to start rather than misread it', async () => {
     const store = memoryStore()
-    const old = spawn(durable(adder, { store, key: (): string => 'c2' }), undefined)
+    const old = spawn(durable(adder, { store, key: (): string => 'c2', seed: zero }), undefined)
     old.cast({ type: 'add', n: 3 })
     await settle()
     old[Symbol.dispose]()
 
-    const next = spawn(durable(counter, { store, key: (): string => 'c2', version: 1 }), undefined)
+    const next = spawn(durable(counter, { store, key: (): string => 'c2', seed: fresh, version: 1 }), undefined)
     await settle()
     expect(String(next.error)).toBe("Error: nonchalant/durable: no migrate for 'c2' from version 0 to 1")
     next[Symbol.dispose]()
@@ -252,11 +255,11 @@ describe('step idempotency keys', () => {
         })
       }
     }
-    const first = spawn(durable(charging, { store, key: (): string => 'pay' }), undefined)
+    const first = spawn(durable(charging, { store, key: (): string => 'pay', seed: zero }), undefined)
     first.cast({ type: 'add', n: 1 })
     await settle()
     first[Symbol.dispose]()
-    const second = spawn(durable(charging, { store, key: (): string => 'pay' }), undefined)
+    const second = spawn(durable(charging, { store, key: (): string => 'pay', seed: zero }), undefined)
     await settle()
     second[Symbol.dispose]()
 
@@ -273,8 +276,9 @@ describe('sleep', () => {
   })
 
   type Nap = { woke: number }
+  const rested: Nap = { woke: 0 }
   const napper: DurableProc<Nap, Msg, void> = async function* (self, _args, d) {
-    let s = d.restored ?? { woke: 0 }
+    let s = d.seed
     yield s
     for await (const _msg of self) {
       await d.sleep('nap', 1000)
@@ -287,7 +291,7 @@ describe('sleep', () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
     const store = memoryStore()
     let clock = 0
-    const opts = { store, key: (): string => 'nap', now: (): number => clock }
+    const opts = { store, key: (): string => 'nap', seed: rested, now: (): number => clock }
 
     const first = spawn(durable(napper, opts), undefined)
     first.cast({ type: 'add', n: 1 })
@@ -313,7 +317,7 @@ describe('sleep', () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
     const store = memoryStore()
     let clock = 0
-    const opts = { store, key: (): string => 'nap2', now: (): number => clock }
+    const opts = { store, key: (): string => 'nap2', seed: rested, now: (): number => clock }
 
     const first = spawn(durable(napper, opts), undefined)
     first.cast({ type: 'add', n: 1 })
@@ -339,7 +343,7 @@ describe('sleep', () => {
         await d.step('ring', () => (after.push('ring'), 0))
       }
     }
-    const p = spawn(durable(sleeper, { store, key: (): string => 'nap4', maxAttempts: 1 }), undefined)
+    const p = spawn(durable(sleeper, { store, key: (): string => 'nap4', seed: rested, maxAttempts: 1 }), undefined)
     p.cast({ type: 'add', n: 1 })
     await settle()
     p[Symbol.dispose]()
@@ -356,7 +360,7 @@ describe('sleep', () => {
     const removed = vi.spyOn(AbortSignal.prototype, 'removeEventListener')
     const store = memoryStore()
     let clock = 0
-    const p = spawn(durable(napper, { store, key: (): string => 'nap3', now: (): number => clock }), undefined)
+    const p = spawn(durable(napper, { store, key: (): string => 'nap3', seed: rested, now: (): number => clock }), undefined)
     await settle()
     const baseline = added.mock.calls.length
 
@@ -382,7 +386,7 @@ describe('latest() on a durable mailbox', () => {
     const store = memoryStore()
     const seen: number[] = []
     const newest: DurableProc<Sum, Msg, void> = async function* (self, _args, d) {
-      let s = d.restored ?? { total: 0 }
+      let s = d.seed
       yield s
       for await (const msg of self.latest()) {
         seen.push(msg.n)
@@ -391,7 +395,7 @@ describe('latest() on a durable mailbox', () => {
         await d.step('slow', () => new Promise<number>((resolve) => setImmediate(() => resolve(0))))
       }
     }
-    const p = spawn(durable(newest, { store, key: (): string => 'l' }), undefined)
+    const p = spawn(durable(newest, { store, key: (): string => 'l', seed: zero }), undefined)
     await settle()
     p.cast({ type: 'add', n: 1 }) // taken at once; the rest queue up behind its slow step
     p.cast({ type: 'add', n: 2 })

@@ -372,7 +372,7 @@ and return a `Proc`, adding behavior rather than shortening syntax.
 `durable(proc)` from `@nonchalant/durable` ([Processes on the
 server](server.md)) is one, and so is the undo/redo middleware in
 `examples/undo-redo`. Because sugar produces a `Proc` and wrappers accept one,
-they compose: `durable(reducer(init, reduce))` is a durable process whose
+they compose: `durable(reducer(init, reduce), opts)` is a durable process whose
 snapshot is its reducer state.
 
 ### reducer
@@ -423,8 +423,9 @@ const counter2 = reducer(() => 0, count)
 The rules:
 
 - `init` receives the spawn (or lookup) arguments and runs once per start, and
-  again after an `on-crash` restart. Under `durable`, the restored snapshot is
-  used instead.
+  again after an `on-crash` restart. Under `durable`, the body starts from
+  `d.seed` instead, so pass the same function as the seed:
+  `durable(reducer(init, count), { store, key, seed: init })`.
 - Returning the state it was given (`===`) means "no change", so nothing is
   yielded. This takes the place of choosing between `break` and `continue` in
   the loop.

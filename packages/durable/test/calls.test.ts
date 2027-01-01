@@ -17,8 +17,10 @@ type VaultMsg =
 
 let worked = 0
 
+const emptyVault: Vault = { reserved: 0, receipts: [] }
+
 const vault: DurableProc<Vault, VaultMsg, { id: string }> = async function* (self, _args, d) {
-  let s: Vault = d.restored ?? { reserved: 0, receipts: [] }
+  let s = d.seed
   yield s
   for await (const msg of self) {
     switch (msg.type) {
@@ -41,7 +43,7 @@ const vault: DurableProc<Vault, VaultMsg, { id: string }> = async function* (sel
 }
 
 const open = (store: Store, id: string) =>
-  spawn(durable(vault, { store, key: (a: { id: string }) => a.id }), { id })
+  spawn(durable(vault, { store, key: (a: { id: string }) => a.id, seed: emptyVault }), { id })
 
 describe('durable calls', () => {
   it('answers a repeated call from the record instead of doing the work again', async () => {
@@ -93,7 +95,7 @@ describe('durable calls', () => {
     const store = memoryStore()
     const brittle: Store = { ...store, commit: async () => { throw new Error('CRASH') } }
 
-    const dying = spawn(durable(vault, { store: brittle, key: (a: { id: string }) => a.id }), { id: 'v4' })
+    const dying = spawn(durable(vault, { store: brittle, key: (a: { id: string }) => a.id, seed: emptyVault }), { id: 'v4' })
     await expect(dying.call({ type: 'reserve', amount: 3, callId: 'order-9' })).rejects.toThrow('CRASH')
     expect(await store.result('v4', 'order-9')).toBeUndefined()
     dying[Symbol.dispose]()
@@ -119,7 +121,7 @@ describe('durable calls', () => {
         p?.[Symbol.dispose]()
       },
     }
-    p = spawn(durable(vault, { store: slow, key: (a: { id: string }) => a.id }), { id: 'v5' })
+    p = spawn(durable(vault, { store: slow, key: (a: { id: string }) => a.id, seed: emptyVault }), { id: 'v5' })
     const answer = p.call({ type: 'reserve', amount: 5, callId: 'order-7' })
     await settle()
 
@@ -157,7 +159,7 @@ describe('durable calls: crash consistency', () => {
     const answers = new Map<string, string[]>()
     let state: Vault | undefined
     for (const budget of [...schedule, Number.POSITIVE_INFINITY]) {
-      const p = spawn(durable(vault, { store: failAfter(store, budget, true), key: (a: { id: string }) => a.id }), { id: 'k' })
+      const p = spawn(durable(vault, { store: failAfter(store, budget, true), key: (a: { id: string }) => a.id, seed: emptyVault }), { id: 'k' })
       await Promise.all(amounts.map(async (amount, i) => {
         const callId = `order-${i}`
         try {
@@ -197,9 +199,11 @@ describe('durable calls: crash consistency', () => {
 type Job = { stage: string; receipt: string }
 type JobMsg = Cast<{ type: 'go'; amount: number }>
 
+const newJob: Job = { stage: 'new', receipt: '' }
+
 const caller = (bank: ReturnType<typeof open>, onStep: () => void): DurableProc<Job, JobMsg, { id: string }> =>
   async function* (self, _args, d) {
-    let s: Job = d.restored ?? { stage: 'new', receipt: '' }
+    let s = d.seed
     yield s
     for await (const msg of self) {
       // one journaled call: the id is derived, so a replay calls with the same one
@@ -229,7 +233,7 @@ describe('d.call across two durable processes', () => {
 
     let steps = 0
     const first = spawn(
-      durable(caller(bank, () => steps++), { store: brittle, key: (a: { id: string }) => a.id }),
+      durable(caller(bank, () => steps++), { store: brittle, key: (a: { id: string }) => a.id, seed: newJob }),
       { id: 'job' },
     )
     first.cast({ type: 'go', amount: 5 })
@@ -241,7 +245,7 @@ describe('d.call across two durable processes', () => {
 
     // nothing was recorded, so the restart replays the message and the call
     const second = spawn(
-      durable(caller(bank, () => steps++), { store: callerStore, key: (a: { id: string }) => a.id }),
+      durable(caller(bank, () => steps++), { store: callerStore, key: (a: { id: string }) => a.id, seed: newJob }),
       { id: 'job' },
     )
     await settle()

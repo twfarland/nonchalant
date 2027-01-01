@@ -81,7 +81,7 @@ type OrderMsg =
   | Call&lt;{ type: 'checkout'; callId: string }, Order&gt;
 
 const order: DurableProc&lt;Order, OrderMsg, { id: string }&gt; = async function* (self, _args, d) {
-  let s: Order = d.restored ?? { status: 'open', total: 0 }     // after a crash, the last saved state
+  let s = d.seed                                                 // the saved state, or a new order's seed
   yield s
   for await (const msg of self) {                                // one message at a time
     switch (msg.type) {
@@ -106,7 +106,11 @@ const order: DurableProc&lt;Order, OrderMsg, { id: string }&gt; = async function
 
 <pre><code data-ts>
 // the server
-const defs = { order: define(durable(order, { store, key: (a: { id: string }) =&gt; a.id })) }
+const defs = { order: define(durable(order, {
+  store,
+  key: (a: { id: string }) =&gt; a.id,
+  seed: { status: 'open', total: 0 },                            // where a new order starts
+})) }
 await serve(defs, { port: 4321 })
 
 // a browser tab, or another service
@@ -124,7 +128,7 @@ await a17.call({ type: 'checkout', callId: 'a17-checkout' })
     <li><strong>No separate tool layer for the agent.</strong> A support agent looks up the same order and sends it the same <code>call</code>. Its tools are processes, and a person's approval is a call that hasn't been answered yet.</li>
   </ul>
 
-  <p>Each piece gets its full explanation later: processes in the next section, durability and agents in <a href="./server.html#durable">Server &amp; agents</a>, serving and connecting in <a href="./anywhere.html">Run anywhere</a>. The body picks up two durable habits, restoring from <code>d.restored</code> and running side effects through <code>d.step</code>. Everything else is the code you would write for an in-memory process.</p>
+  <p>Each piece gets its full explanation later: processes in the next section, durability and agents in <a href="./server.html#durable">Server &amp; agents</a>, serving and connecting in <a href="./anywhere.html">Run anywhere</a>. The body picks up two durable habits, starting from <code>d.seed</code> (the saved state, or the seed for a new order) and running side effects through <code>d.step</code>. Everything else is the code you would write for an in-memory process.</p>
 
   <h3>What one model buys you</h3>
 

@@ -21,7 +21,7 @@ import { fileURLToPath } from 'node:url'
 import { spawn } from '@nonchalant/core'
 import { durable } from '@nonchalant/durable'
 import { sqliteStore } from './sqlite-store.ts'
-import { TABLES, account, type Account } from './accounts.ts'
+import { TABLES, account, emptyAccount, type Account } from './accounts.ts'
 
 const sqlite = await import('node:sqlite').catch(() => undefined)
 const reason = sqlite === undefined ? ' (skipped: node:sqlite is not importable on this Node)' : ''
@@ -85,7 +85,7 @@ describe.skipIf(sqlite === undefined)(`several processes on one SQLite file, kil
     const instance = db.prepare('SELECT cursor, snapshot FROM instances WHERE key = ?')
     const states = new Map<string, Account>()
     for (const key of keys) {
-      const p = spawn(durable(account, { store, key: (a: { id: string }) => a.id }), { id: key })
+      const p = spawn(durable(account, { store, key: (a: { id: string }) => a.id, seed: emptyAccount }), { id: key })
       for (let i = 0; i < 200; i++) {
         await settle()
         if ((await store.pending(key, Number(instance.get(key)!['cursor']))).length === 0) break

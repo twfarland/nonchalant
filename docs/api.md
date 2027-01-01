@@ -20,7 +20,7 @@ The runtime. No dependencies, no DOM.
 | `spawn` | `spawn(proc, args, opts?)` → `Process<T \| undefined, In>`; with `opts.initial`, `Process<T, In>` | Runs an async generator as a supervised process. A bare `spawn` from inside a process body attaches to that process only during the synchronous part of a step; use `self.spawn` there, which is owned across `await`. | [spawn](concepts.md#spawn) |
 | `derive` | `derive<T>(fn: () => T)` → `Process<T>` | A memoised computation over other processes. Recomputes when what it read changes; notifies only when its result changes. No mailbox. | [derive](concepts.md#derive) |
 | `cell` | `cell<T>(initial: T)` → `Process<T, T>` | Sugar for widget state: a process whose messages are its next values. | [Layers](concepts.md#layers-the-primitive-and-its-sugar) |
-| `reducer` | `reducer<T, In, A = void>(init: (args: A) => T, reduce: Reducer<T, In>)` → `Proc<T, In, A>` | Sugar for the loop-switch-yield process: yields `init(args)`, then `reduce(state, msg)` for each message whose result is a different state (`!==`). `init` reruns on an `on-crash` restart; under `durable`, the restored snapshot replaces it. Named after `reduce`. | [Layers](concepts.md#reducer) |
+| `reducer` | `reducer<T, In, A = void>(init: (args: A) => T, reduce: Reducer<T, In>)` → `Proc<T, In, A>` | Sugar for the loop-switch-yield process: yields `init(args)`, then `reduce(state, msg)` for each message whose result is a different state (`!==`). `init` reruns on an `on-crash` restart; under `durable`, `d.seed` replaces it (pass `seed: init`). Named after `reduce`. | [Layers](concepts.md#reducer) |
 | `channel` | `channel<In>(signal?: AbortSignal)` → `Self<In> & Disposable` | A standalone mailbox implementing `Self`, for middleware and for driving a generator in tests. Iteration ends when `signal` aborts or the channel is disposed, and children spawned through its `spawn` are disposed then. | [Self](concepts.md#self-from-the-inside) |
 | `mount` | `mount<Out>(sink: Sink<Out>, view: ProcessBase<Out \| undefined> \| Out)` → `Disposable` | Attaches a view to any sink. `@nonchalant/dom` exports a DOM-specific `mount` that most code uses instead. | [Views and sinks](concepts.md#views-and-sinks) |
 | `onProcessError` | `onProcessError(handler: (error: unknown, name: string) => void)` → `() => void` | Observes every process crash, including ones a restart recovers from: the thrown value and the generator function's name, a microtask after the crash. One handler at a time; returns its remover. With none installed, a crash shows only on the handle and in rejected calls. | [Error handling](errors.md#processes) |
@@ -243,7 +243,7 @@ storage port. Isomorphic. [Processes on the server](server.md) is the guide.
 | type | what it is |
 |---|---|
 | `DurableProc<T, In, Args>` | `(self: Self<In>, args: Args, durable: Durable<T>) => AsyncGenerator<T>` |
-| `Durable<T>` | `restored: T \| undefined` (the last committed state, migrated); `step(name, fn: (idempotencyKey: string) => R \| Promise<R>)` (an effect recorded exactly once; `fn` gets `${key}#${seq}#${index}`, stable across replays); `call(name, invoke: (callId: string) => Promise<R>)` (a call with a replay-stable id); `sleep(name, ms)` (a journaled deadline, which also makes the key due for a `scheduler`). |
+| `Durable<T>` | `seed: T` (the last committed state, migrated, or the `seed` option when the key has never committed); `step(name, fn: (idempotencyKey: string) => R \| Promise<R>)` (an effect recorded exactly once; `fn` gets `${key}#${seq}#${index}`, stable across replays); `call(name, invoke: (callId: string) => Promise<R>)` (a call with a replay-stable id); `sleep(name, ms)` (a journaled deadline, which also makes the key due for a `scheduler`). |
 | `DurableTxProc<T, In, Args, Tx>` | `(self: Self<In>, args: Args, durable: DurableTx<T, Tx>) => AsyncGenerator<T>`: a body that runs on a `TransactionalStore<Tx>`. A `DurableProc` is assignable to it. |
 | `DurableTx<T, Tx>` | `Durable<T>` plus `local(name, fn: (tx: Tx) => R)`. `fn` runs synchronously inside the transaction that records its result, so a write to the store's own database happens exactly once, and a replay returns the record without calling `fn`. A throw from `fn` rolls back and counts as the message's attempt. A promise returned from `fn` is refused. Make calls and casts after it, never inside it. |
 | `DurableOpts<T, Args>` | Below. |
@@ -270,6 +270,7 @@ storage port. Isomorphic. [Processes on the server](server.md) is the guide.
 |---|---|---|
 | `store` | required | The `Store` adapter. |
 | `key` | required | `(args: Args) => string`: the storage identity of an instance, usually from its lookup args. |
+| `seed` | required | `T \| ((args: Args) => T)`: the state a key starts from before it has committed anything; the body receives it as `d.seed`. |
 | `now` | `Date.now` | Wall clock for `sleep` and the wake times it records; injected so tests do not wait. |
 | `version` | `0` | The snapshot schema version this code writes. |
 | `migrate` | none | `(old: Json, from: number) => T`: brings a snapshot committed under another version up to date. Required once `version` moves. |

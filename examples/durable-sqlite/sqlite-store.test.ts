@@ -43,6 +43,7 @@ describe.skipIf(sqlite === undefined)(`sqliteStore${reason}`, () => {
 // ---------- a file that outlives its process ----------
 
 type Order = { items: number; charged: number; shipped: boolean }
+const emptyOrder: Order = { items: 0, charged: 0, shipped: false }
 type OrderMsg = Cast<{ type: 'add' }> | Cast<{ type: 'checkout' }>
 
 let clock = 0
@@ -50,7 +51,7 @@ let charges = 0
 
 /** Checkout charges once, waits out a cool-off, then ships: a crash in the cool-off is mid-message. */
 const order: DurableProc<Order, OrderMsg, { id: string }> = async function* (self, _args, d) {
-  let s = d.restored ?? { items: 0, charged: 0, shipped: false }
+  let s = d.seed
   yield s
   for await (const msg of self) {
     switch (msg.type) {
@@ -101,7 +102,7 @@ describe.skipIf(sqlite === undefined)(`a durable process on a SQLite file${reaso
     const path = file()
 
     const first = opened(path)
-    const p = spawn(durable(order, { store: first.store, key: (a: { id: string }) => a.id, now: () => clock }), { id: 'o1' })
+    const p = spawn(durable(order, { store: first.store, key: (a: { id: string }) => a.id, seed: emptyOrder, now: () => clock }), { id: 'o1' })
     p.cast({ type: 'add' })
     p.cast({ type: 'add' })
     p.cast({ type: 'checkout' })
@@ -113,7 +114,7 @@ describe.skipIf(sqlite === undefined)(`a durable process on a SQLite file${reaso
 
     clock = 5000
     const second = opened(path)
-    const q = spawn(durable(order, { store: second.store, key: (a: { id: string }) => a.id, now: () => clock }), { id: 'o1' })
+    const q = spawn(durable(order, { store: second.store, key: (a: { id: string }) => a.id, seed: emptyOrder, now: () => clock }), { id: 'o1' })
     await settle()
     expect(q()).toStrictEqual({ items: 2, charged: 20, shipped: true })
     expect(charges).toBe(1) // the charge was answered from the file
@@ -128,7 +129,7 @@ describe.skipIf(sqlite === undefined)(`a durable process on a SQLite file${reaso
     const path = file()
 
     const first = opened(path)
-    const opts = { key: (a: { id: string }) => a.id, now: () => clock }
+    const opts = { key: (a: { id: string }) => a.id, seed: emptyOrder, now: () => clock }
     const p = spawn(durable(order, { ...opts, store: first.store }), { id: 'o2' })
     p.cast({ type: 'add' })
     p.cast({ type: 'checkout' })

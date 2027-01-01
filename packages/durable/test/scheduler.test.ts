@@ -16,9 +16,11 @@ let rung: string[] = []
 let delivered: string[] = []
 let hold: Promise<void> | undefined
 
+const awake: Nap = { woke: 0 }
+
 /** Sleeps a second per message, then rings (journaled) and delivers (journaled, and held while `hold` is set). */
 const napper: DurableProc<Nap, Msg, { id: string }> = async function* (self, args, d) {
-  let s = d.restored ?? { woke: 0 }
+  let s = d.seed
   yield s
   for await (const msg of self) {
     switch (msg.type) {
@@ -41,7 +43,7 @@ const napper: DurableProc<Nap, Msg, { id: string }> = async function* (self, arg
 
 /** One host: its own registry over the shared store. */
 const host = (store: Store, opts: { maxAttempts?: number } = {}) =>
-  registry({ nap: define(durable(napper, { store, key: (a: { id: string }) => a.id, now: () => clock, ...opts })) })
+  registry({ nap: define(durable(napper, { store, key: (a: { id: string }) => a.id, seed: awake, now: () => clock, ...opts })) })
 
 const advance = async (ms: number): Promise<void> => {
   clock += ms
@@ -145,13 +147,13 @@ describe('scheduler', () => {
     const store = memoryStore(() => clock)
     let failures = 0
     const bad: DurableProc<Nap, Msg, { id: string }> = async function* (self, _args, d) {
-      yield d.restored ?? { woke: 0 }
+      yield d.seed
       for await (const _msg of self) {
         failures++
         throw new Error('boom')
       }
     }
-    const reg = registry({ bad: define(durable(bad, { store, key: (a: { id: string }) => a.id, now: () => clock, maxAttempts: 3 })) })
+    const reg = registry({ bad: define(durable(bad, { store, key: (a: { id: string }) => a.id, seed: awake, now: () => clock, maxAttempts: 3 })) })
     reg.lookup('bad', { id: 'p' }).cast({ type: 'nap' })
     await settle()
     expect(failures).toBe(1)
@@ -235,7 +237,7 @@ let gate: Promise<number> | undefined
 
 /** One journaled effect per message, which waits on `gate` while it is set. */
 const worker: DurableProc<Job, Cast<{ type: 'work' }>, { id: string }> = async function* (self, _args, d) {
-  let s = d.restored ?? { done: 0 }
+  let s = d.seed
   yield s
   for await (const msg of self) {
     switch (msg.type) {
@@ -250,7 +252,7 @@ const worker: DurableProc<Job, Cast<{ type: 'work' }>, { id: string }> = async f
 
 const workers = (store: Store, evict?: number) =>
   registry({
-    work: define(durable(worker, { store, key: (a: { id: string }) => a.id, now: () => clock, redeliverAfter: 5000 }), evict === undefined ? undefined : { evict }),
+    work: define(durable(worker, { store, key: (a: { id: string }) => a.id, seed: { done: 0 }, now: () => clock, redeliverAfter: 5000 }), evict === undefined ? undefined : { evict }),
   })
 
 const never = (): Promise<number> => new Promise(() => {}) // a host that died mid-effect
@@ -289,7 +291,7 @@ describe('work in flight', () => {
     const store = memoryStore(() => clock)
     let attempts = 0
     const racing: DurableProc<Nap, Msg, { id: string }> = async function* (self, _args, d) {
-      let s = d.restored ?? { woke: 0 }
+      let s = d.seed
       yield s
       for await (const msg of self) {
         switch (msg.type) {
@@ -308,7 +310,7 @@ describe('work in flight', () => {
         yield s
       }
     }
-    const reg = registry({ nap: define(durable(racing, { store, key: (a: { id: string }) => a.id, now: () => clock, maxAttempts: 3 }), { evict: 300 }) })
+    const reg = registry({ nap: define(durable(racing, { store, key: (a: { id: string }) => a.id, seed: awake, now: () => clock, maxAttempts: 3 }), { evict: 300 }) })
     reg.lookup('nap', { id: 'r' }).cast({ type: 'nap' })
     await settle()
     expect(attempts).toBe(1)
@@ -374,7 +376,7 @@ describe('work in flight', () => {
   it('a sleeping entry is still idle-evicted, and its deadline wakes it', async () => {
     const store = memoryStore(() => clock)
     const reg = registry({
-      nap: define(durable(napper, { store, key: (a: { id: string }) => a.id, now: () => clock }), { evict: 300 }),
+      nap: define(durable(napper, { store, key: (a: { id: string }) => a.id, seed: awake, now: () => clock }), { evict: 300 }),
     })
     const first = reg.lookup('nap', { id: 'n1' })
     first.cast({ type: 'nap' })

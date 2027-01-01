@@ -21,7 +21,7 @@ const outcome = async (p: Promise<string>): Promise<string> => {
 
 describe('replyAfterCommit, answerStable: a handler that replies twice', () => {
   const twice: DurableProc<number, Ask, void> = async function* (self, _args, d) {
-    let n = d.restored ?? 0
+    let n = d.seed
     yield n
     for await (const msg of self) {
       msg.reply('first')
@@ -33,7 +33,7 @@ describe('replyAfterCommit, answerStable: a handler that replies twice', () => {
 
   it('records the answer the caller was told, so a retry hears the same one', async () => {
     const store = memoryStore()
-    const p = spawn(durable(twice, { store, key: (): string => 'k' }), undefined)
+    const p = spawn(durable(twice, { store, key: (): string => 'k', seed: 0 }), undefined)
     expect(await p.call({ type: 'ask', callId: 'c1' })).toBe('first')
     await settle()
     expect(await store.result('k', 'c1')).toBe('first')
@@ -54,7 +54,7 @@ describe('replyAfterCommit: a call dead-lettered after it replied', () => {
 
   it('is not told an answer that nothing recorded', async () => {
     const store = memoryStore()
-    const p = spawn(durable(replyThenThrow, { store, key: (): string => 'k', maxAttempts: 1 }), undefined)
+    const p = spawn(durable(replyThenThrow, { store, key: (): string => 'k', seed: 0, maxAttempts: 1 }), undefined)
     expect(await outcome(p.call({ type: 'ask', callId: 'c1' }))).toBe('rejected Error: boom')
     expect(await store.result('k', 'c1')).toBe(undefined)
     expect(store.dead('k')).toStrictEqual([{ seq: 1, msg: { type: 'ask', callId: 'c1' }, callId: 'c1', error: 'Error: boom' }])
@@ -64,8 +64,9 @@ describe('replyAfterCommit: a call dead-lettered after it replied', () => {
 
 describe('noIdleWaiter: latest() passing over a call', () => {
   let release = (): void => {}
+  const none: string[] = []
   const newest: DurableProc<string[], Work | Ask, void> = async function* (self, _args, d) {
-    let s: string[] = d.restored ?? []
+    let s = d.seed
     yield s
     for await (const msg of self.latest()) {
       switch (msg.type) {
@@ -84,7 +85,7 @@ describe('noIdleWaiter: latest() passing over a call', () => {
 
   it('rejects its caller once the skip commits, and a retry under the same id is handled', async () => {
     const store = memoryStore()
-    const p = spawn(durable(newest, { store, key: (): string => 'k' }), undefined)
+    const p = spawn(durable(newest, { store, key: (): string => 'k', seed: none }), undefined)
     await settle()
     p.cast({ type: 'work' }) // taken at once; the rest queue behind its step
     const skipped = p.call({ type: 'ask', callId: 'c1' })
@@ -98,7 +99,7 @@ describe('noIdleWaiter: latest() passing over a call', () => {
     expect(await store.load('k').then((l) => l.cursor)).toBe(3)
     p[Symbol.dispose]()
 
-    const back = spawn(durable(newest, { store, key: (): string => 'k' }), undefined)
+    const back = spawn(durable(newest, { store, key: (): string => 'k', seed: none }), undefined)
     expect(await back.call({ type: 'ask', callId: 'c1' })).toBe('answered')
     await settle()
     expect(back()).toStrictEqual(['work', 'work', 'ask'])
@@ -109,7 +110,7 @@ describe('noIdleWaiter: latest() passing over a call', () => {
 describe('fencedEnds: a superseded activation whose handler throws', () => {
   let fail = (): void => {}
   const flaky: DurableProc<number, Work, void> = async function* (self, _args, d) {
-    yield d.restored ?? 0
+    yield d.seed
     for await (const _msg of self) {
       await d.step('effect', () => new Promise<number>((_, reject) => (fail = () => reject(new Error('gateway down')))))
     }
@@ -119,7 +120,7 @@ describe('fencedEnds: a superseded activation whose handler throws', () => {
     const inner = memoryStore()
     let loads = 0
     const store: Store = { ...inner, load: (key) => (loads++, inner.load(key)) }
-    const p = spawn(durable(flaky, { store, key: (): string => 'k', maxAttempts: 3 }), undefined, { restart: 'on-crash', maxRestarts: 3 })
+    const p = spawn(durable(flaky, { store, key: (): string => 'k', seed: 0, maxAttempts: 3 }), undefined, { restart: 'on-crash', maxRestarts: 3 })
     p.cast({ type: 'work' })
     await settle()
     const later = await inner.load('k') // another host claims the key mid-message
@@ -139,7 +140,7 @@ describe('fencedEnds: a superseded activation whose handler throws', () => {
       let loads = 0
       const store: Store = { ...inner, load: (key) => (loads++, inner.load(key)) }
       const opts = maxAttempts === undefined ? {} : { maxAttempts }
-      const p = spawn(durable(flaky, { store, key: (): string => 'k', ...opts }), undefined, { restart: 'on-crash', maxRestarts: 3 })
+      const p = spawn(durable(flaky, { store, key: (): string => 'k', seed: 0, ...opts }), undefined, { restart: 'on-crash', maxRestarts: 3 })
       p.cast({ type: 'work' })
       await settle()
       await inner.load('k')
@@ -162,7 +163,7 @@ describe('localExactlyOnce (durable_tx.qnt): a write to the store’s own databa
   const applied = new Map<string, number>()
   let parked: (() => void) | undefined
   const viaStep: DurableProc<number, Pay, { park: boolean }> = async function* (self, { park }, d) {
-    let n = d.restored ?? 0
+    let n = d.seed
     yield n
     for await (const msg of self) {
       if (park) await new Promise<void>((resolve) => (parked = resolve))
@@ -184,10 +185,10 @@ describe('localExactlyOnce (durable_tx.qnt): a write to the store’s own databa
         return Promise.reject(new Error('host died'))
       },
     }
-    const first = spawn(durable(viaStep, { store, key: (): string => 'k' }), { park: false })
+    const first = spawn(durable(viaStep, { store, key: (): string => 'k', seed: 0 }), { park: false })
     first.cast({ type: 'pay', id: 'p1' })
     await settle()
-    const second = spawn(durable(viaStep, { store, key: (): string => 'k' }), { park: false })
+    const second = spawn(durable(viaStep, { store, key: (): string => 'k', seed: 0 }), { park: false })
     await settle()
     expect(applied.get('p1')).toBe(2) // d.local in the same place writes once (local.test.ts)
     expect(second()).toBe(1)
@@ -198,11 +199,11 @@ describe('localExactlyOnce (durable_tx.qnt): a write to the store’s own databa
   it('is applied twice when a later activation supersedes one about to write (the shortest trace)', async () => {
     applied.clear()
     const store = memoryStore()
-    const a = spawn(durable(viaStep, { store, key: (): string => 'k' }), { park: true })
+    const a = spawn(durable(viaStep, { store, key: (): string => 'k', seed: 0 }), { park: true })
     a.cast({ type: 'pay', id: 'p1' })
     await settle()
     const release = parked!
-    const b = spawn(durable(viaStep, { store, key: (): string => 'k' }), { park: false }) // claims the key and replays p1
+    const b = spawn(durable(viaStep, { store, key: (): string => 'k', seed: 0 }), { park: false }) // claims the key and replays p1
     await settle()
     release() // the superseded activation still runs the step it was about to run
     await settle()
@@ -219,8 +220,9 @@ describe('startedNeverSkipped: latest() after a restart', () => {
   const charged: string[] = []
   const shipped: string[] = []
   let parked = false
+  const none: string[] = []
   const newest: DurableProc<string[], Job, { park: boolean; plain?: boolean }> = async function* (self, { park, plain }, d) {
-    let s: string[] = d.restored ?? []
+    let s = d.seed
     yield s
     for await (const msg of plain === true ? self : self.latest()) {
       await d.step('charge', () => (charged.push(msg.id), 0))
@@ -236,7 +238,7 @@ describe('startedNeverSkipped: latest() after a restart', () => {
 
   it('finishes the message an earlier activation started instead of passing over it', async () => {
     const store = memoryStore()
-    const first = spawn(durable(newest, { store, key: (): string => 'k' }), { park: true })
+    const first = spawn(durable(newest, { store, key: (): string => 'k', seed: none }), { park: true })
     first.cast({ type: 'job', id: 'j1' })
     await settle()
     first.cast({ type: 'job', id: 'j2' }) // queued behind the one in flight
@@ -244,7 +246,7 @@ describe('startedNeverSkipped: latest() after a restart', () => {
     expect(parked).toBe(true)
     first[Symbol.dispose]()
 
-    const second = spawn(durable(newest, { store, key: (): string => 'k' }), { park: false })
+    const second = spawn(durable(newest, { store, key: (): string => 'k', seed: none }), { park: false })
     await settle()
     expect(second()).toStrictEqual(['j1', 'j2'])
     expect(charged).toStrictEqual(['j1', 'j2'])
@@ -259,7 +261,7 @@ describe('startedNeverSkipped: latest() after a restart', () => {
     const { epoch } = await store.load('k')
     await store.append('k', epoch, { type: 'job', id: 'j1' })
     await store.append('k', epoch, { type: 'job', id: 'j2' })
-    const run = durable(newest, { store, key: (): string => 'k' })
+    const run = durable(newest, { store, key: (): string => 'k', seed: none })
     const byLatest = spawn(run, { park: true }) // takes j2, charges it, dies
     await settle()
     byLatest[Symbol.dispose]()
@@ -279,7 +281,7 @@ describe('startedNeverSkipped: latest() after a restart', () => {
 describe('no lost casts: an append the store refuses', () => {
   type Add = Cast<{ type: 'add'; n: number }>
   const sum: DurableProc<number[], Add, void> = async function* (self, _args, d) {
-    let seen = d.restored ?? []
+    let seen = d.seed
     yield seen
     for await (const msg of self) {
       seen = [...seen, msg.n]
@@ -294,7 +296,7 @@ describe('no lost casts: an append the store refuses', () => {
 
   it('hands the refused cast and every cast after it to the restarted instance, in order', async () => {
     const store = memoryStore()
-    const p = spawn(durable(sum, { store: flaky(store), key: (): string => 'k' }), undefined, { restart: 'on-crash', quiet: true })
+    const p = spawn(durable(sum, { store: flaky(store), key: (): string => 'k', seed: [] }), undefined, { restart: 'on-crash', quiet: true })
     p.cast({ type: 'add', n: 1 })
     p.cast({ type: 'add', n: 2 })
     p.cast({ type: 'add', n: 3 })
@@ -308,7 +310,7 @@ describe('no lost casts: an append the store refuses', () => {
 describe('evictionKeepsCasts: a registry evicting an instance whose append is in flight', () => {
   type Add = Cast<{ type: 'add'; n: number }>
   const sum: DurableProc<number[], Add, void> = async function* (self, _args, d) {
-    let seen = d.restored ?? []
+    let seen = d.seed
     yield seen
     for await (const msg of self) {
       seen = [...seen, msg.n]
@@ -328,7 +330,7 @@ describe('evictionKeepsCasts: a registry evicting an instance whose append is in
         load: (key) => (loads++, inner.load(key)),
         append: async (...a) => (await gate, inner.append(...a)),
       }
-      const reg = registry({ sum: define(durable(sum, { store, key: (): string => 'k' }), { evict: 100 }) })
+      const reg = registry({ sum: define(durable(sum, { store, key: (): string => 'k', seed: [] }), { evict: 100 }) })
       const first = reg.lookup('sum')
       await settle()
       first.cast({ type: 'add', n: 1 })
@@ -353,7 +355,7 @@ describe('evictionKeepsCasts: a registry evicting an instance whose append is in
 
 describe('lostCasts: a cast a superseded activation could not journal', () => {
   const counter: DurableProc<number, Work, void> = async function* (self, _args, d) {
-    let n = d.restored ?? 0
+    let n = d.seed
     yield n
     for await (const _msg of self) yield ++n
   }
@@ -361,7 +363,7 @@ describe('lostCasts: a cast a superseded activation could not journal', () => {
   it('is journaled by the instance claiming the key back, not handed to onLost', async () => {
     const store = memoryStore()
     const lost: [string, unknown][] = []
-    const p = spawn(durable(counter, { store, key: (): string => 'k', onLost: (key, msg) => void lost.push([key, msg]) }), undefined)
+    const p = spawn(durable(counter, { store, key: (): string => 'k', seed: 0, onLost: (key, msg) => void lost.push([key, msg]) }), undefined)
     await settle()
     await store.load('k') // another host claims the key
     p.cast({ type: 'work' })
@@ -387,7 +389,7 @@ describe('lostCasts: a cast a superseded activation could not journal', () => {
       },
     }
     const lost: [string, unknown][] = []
-    const p = spawn(durable(counter, { store, key: (): string => 'k', onLost: (key, msg) => void lost.push([key, msg]) }), undefined)
+    const p = spawn(durable(counter, { store, key: (): string => 'k', seed: 0, onLost: (key, msg) => void lost.push([key, msg]) }), undefined)
     await settle()
     p.cast({ type: 'work' })
     await settle()
@@ -400,7 +402,7 @@ describe('lostCasts: a cast a superseded activation could not journal', () => {
   it('with maxReclaims 0, is handed to onLost rather than dropped in silence', async () => {
     const store = memoryStore()
     const lost: [string, unknown][] = []
-    const p = spawn(durable(counter, { store, key: (): string => 'k', maxReclaims: 0, onLost: (key, msg) => void lost.push([key, msg]) }), undefined)
+    const p = spawn(durable(counter, { store, key: (): string => 'k', seed: 0, maxReclaims: 0, onLost: (key, msg) => void lost.push([key, msg]) }), undefined)
     await settle()
     await store.load('k')
     p.cast({ type: 'work' })
@@ -414,7 +416,7 @@ describe('lostCasts: a cast a superseded activation could not journal', () => {
 describe('castAsCall: a call member cast to a durable process', () => {
   type Msg = Call<{ type: 'ask'; callId: string }, number> | Cast<{ type: 'bump' }>
   const asker: DurableProc<number, Msg, void> = async function* (self, _args, d) {
-    let n = d.restored ?? 0
+    let n = d.seed
     yield n
     for await (const msg of self) {
       switch (msg.type) {
@@ -431,7 +433,7 @@ describe('castAsCall: a call member cast to a durable process', () => {
 
   it('finds an inert reply when first delivered and on replay, so it is handled rather than poisoning the key', async () => {
     const store = memoryStore()
-    const open = () => spawn(durable(asker, { store, key: (): string => 'k', maxAttempts: 2 }), undefined)
+    const open = () => spawn(durable(asker, { store, key: (): string => 'k', seed: 0, maxAttempts: 2 }), undefined)
     const p = open()
     const untyped = p.cast as unknown as (msg: { type: 'ask'; callId: string }) => void
     untyped({ type: 'ask', callId: 'c1' })

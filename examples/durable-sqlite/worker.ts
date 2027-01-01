@@ -10,7 +10,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { define, registry } from '@nonchalant/core'
 import { durable, scheduler } from '@nonchalant/durable'
 import { sqliteStore } from './sqlite-store.ts'
-import { TABLES, account } from './accounts.ts'
+import { TABLES, account, emptyAccount } from './accounts.ts'
 
 const [file, host, keyCount] = process.argv.slice(2) as [string, string, string]
 const db = new DatabaseSync(file)
@@ -20,7 +20,7 @@ db.exec(TABLES)
 const heard = db.prepare('INSERT INTO heard (call_id, answer) VALUES (?, ?)')
 
 const accounts = registry({
-  account: define(durable(account, { store, key: (a: { id: string }) => a.id, redeliverAfter: 300 })),
+  account: define(durable(account, { store, key: (a: { id: string }) => a.id, seed: emptyAccount, redeliverAfter: 300 })),
 })
 scheduler({ store, wake: (id) => accounts.lookup('account', { id }), interval: 20, lease: 300, onError: () => {} })
 

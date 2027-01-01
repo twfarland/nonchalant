@@ -67,11 +67,13 @@ const OUT_OF_BUDGET = '(out of budget)'
 
 export type WorkerState = { runs: number; last: string }
 
+export const idleWorker: WorkerState = { runs: 0, last: '' }
+
 export type ResearchMsg = Call<{ type: 'research'; topic: string; callId: string }, string>
 
 export const researcher: DurableProc<WorkerState, ResearchMsg, Shared & { id: string }> =
   async function* (self, { search, budget: meter }, d) {
-    let s: WorkerState = d.restored ?? { runs: 0, last: '' }
+    let s = d.seed
     yield s
     for await (const msg of self) {
       const allowance = await d.step('budget', () => meter.call({ type: 'spend', tokens: 120 }))
@@ -88,7 +90,7 @@ export type WriteMsg = Call<{ type: 'write'; topic: string; notes: string; callI
 
 export const writer: DurableProc<WorkerState, WriteMsg, Shared & { id: string }> =
   async function* (self, { model, budget: meter }, d) {
-    let s: WorkerState = d.restored ?? { runs: 0, last: '' }
+    let s = d.seed
     yield s
     for await (const msg of self) {
       const allowance = await d.step('budget', () => meter.call({ type: 'spend', tokens: 200 }))
@@ -124,7 +126,7 @@ export const initialPipeline: Pipeline = { stage: 'idle', topic: '', notes: '', 
 
 export const supervisor: DurableProc<Pipeline, PipelineMsg, Crew & { id: string }> =
   async function* (self, crew, d) {
-    let s: Pipeline = d.restored ?? initialPipeline
+    let s = d.seed
     yield s
 
     for await (const msg of self) {

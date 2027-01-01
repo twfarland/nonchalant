@@ -8,7 +8,7 @@ import type { Process } from '@nonchalant/core'
 import { durable, memoryStore } from '@nonchalant/durable'
 import type { Store } from '@nonchalant/durable'
 import {
-  RECORDS, emptyLedger, job, ledger, refOf, tallyOf,
+  RECORDS, emptyLedger, idleJob, job, ledger, refOf, tallyOf,
   type Clock, type JobMsg, type JobState, type LedgerMsg, type LedgerState,
 } from './job.ts'
 import { JOB_ID, readable, rig } from './rig.ts'
@@ -83,7 +83,7 @@ interface World {
 function world(store: Store = memoryStore()): World {
   const clock = manualClock()
   const dest = spawn(ledger, undefined, { initial: emptyLedger })
-  const run = durable(job, { store, key: (a: { id: string }) => a.id })
+  const run = durable(job, { store, key: (a: { id: string }) => a.id, seed: idleJob })
   return { store, clock, ledger: dest, start: () => spawn(run, { id: JOB_ID, site: { clock, ledger: dest } }) }
 }
 

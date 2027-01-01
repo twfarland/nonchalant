@@ -112,7 +112,7 @@ const proc = (begin: (host: Host) => [number, Gate], end: (id: number) => void, 
   }
 
 async function* body(self: Parameters<DurableTxProc<number[], Msg, Args, MemoryTx>>[0], d: Parameters<DurableTxProc<number[], Msg, Args, MemoryTx>>[2], gate: Gate, ran: string[], rx: Process<number | undefined, Note> | undefined): AsyncGenerator<number[]> {
-  let s: number[] = d.restored ?? []
+  let s = d.seed
   yield s
   const inbox = (gate.newest ? self.latest() : self)[Symbol.asyncIterator]()
   for (;;) {
@@ -247,7 +247,7 @@ function faulty(inner: MemoryTxStore, ranLocal: (key: string) => void): Faulty {
 type Ended = 'crashed' | 'fenced' | 'crashedFenced' | 'evicted'
 
 const receiver: DurableProc<number, Note, void> = async function* (self, _args, d) {
-  let n = d.restored ?? 0
+  let n = d.seed
   yield n
   for await (const msg of self) {
     n++
@@ -268,7 +268,7 @@ function receiving(): { rx: Process<number | undefined, Note>; journaled: Map<nu
       return rxInner.append(key, epoch, msg, callId, wakeAt)
     },
   }
-  return { rx: spawn(durable(receiver, { store, key: () => 'rx' }), undefined), journaled, store }
+  return { rx: spawn(durable(receiver, { store, key: () => 'rx', seed: 0 }), undefined), journaled, store }
 }
 
 async function replay(rows: Row[], where: string, withTx: boolean): Promise<void> {
@@ -292,7 +292,7 @@ async function replay(rows: Row[], where: string, withTx: boolean): Promise<void
     return [id, gate]
   }
   const run = durable(proc(begin, (id) => void closed.add(id), ran, rcv?.rx), {
-    store, key: () => KEY, now: () => clock, maxAttempts: MAX_ATTEMPTS, redeliverAfter: R, maxReclaims: MAX_RECLAIMS, onLost: () => void lost++,
+    store, key: () => KEY, seed: [], now: () => clock, maxAttempts: MAX_ATTEMPTS, redeliverAfter: R, maxReclaims: MAX_RECLAIMS, onLost: () => void lost++,
   })
 
   // an activation that ends records how: returning is a fence, throwing a crash

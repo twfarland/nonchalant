@@ -27,9 +27,11 @@ const ledger = (): Ledger => {
   }
 }
 
+const start: State = { done: [], total: 0 }
+
 const workflow = (log: Ledger): DurableProc<State, Msg, { id: string }> =>
   async function* (self, _args, d) {
-    let s: State = d.restored ?? { done: [], total: 0 }
+    let s = d.seed
     yield s
     for await (const msg of self) {
       const charged = await d.step('charge', () => log.run('charge', msg.n * 2))
@@ -43,7 +45,7 @@ describe('durable', () => {
   it('restores its state and picks up where it stopped', async () => {
     const store = memoryStore()
     const log = ledger()
-    const opts = { store, key: (a: { id: string }) => a.id }
+    const opts = { store, key: (a: { id: string }) => a.id, seed: start }
 
     const first = spawn(durable(workflow(log), opts), { id: 'w1' })
     first.cast({ type: 'order', n: 5 })
@@ -61,7 +63,7 @@ describe('durable', () => {
   it('an effect completed before the crash is answered from the journal, not re-run', async () => {
     const store = memoryStore()
     const log = ledger()
-    const opts = { store, key: (a: { id: string }) => a.id }
+    const opts = { store, key: (a: { id: string }) => a.id, seed: start }
 
     // die during the second effect's journal write: 'charge' is recorded, 'ship' is not
     let writes = 0
@@ -92,7 +94,7 @@ describe('durable', () => {
   it('a message the process never finished is redelivered', async () => {
     const store = memoryStore()
     const log = ledger()
-    const opts = { store, key: (a: { id: string }) => a.id }
+    const opts = { store, key: (a: { id: string }) => a.id, seed: start }
 
     const p = spawn(durable(workflow(log), opts), { id: 'w3' })
     p.cast({ type: 'order', n: 1 })
@@ -110,7 +112,7 @@ describe('durable', () => {
   it('a store that will not take a message crashes the process instead of dropping it', async () => {
     const store = memoryStore()
     const refuses: Store = { ...store, append: async () => { throw new Error('disk full') } }
-    const p = spawn(durable(workflow(ledger()), { store: refuses, key: (): string => 'w5' }), { id: 'w5' })
+    const p = spawn(durable(workflow(ledger()), { store: refuses, key: (): string => 'w5', seed: start }), { id: 'w5' })
     p.cast({ type: 'order', n: 1 })
     await settle()
     expect(String(p.error)).toMatch(/disk full/)
@@ -119,17 +121,17 @@ describe('durable', () => {
 
   it('a step sequence that drifts on replay is refused, not silently mismatched', async () => {
     const store = memoryStore()
-    const opts = { store, key: (): string => 'w4' }
+    const opts = { store, key: (): string => 'w4', seed: start }
 
     const before: DurableProc<State, Msg, void> = async function* (self, _a, d) {
-      yield { done: [], total: 0 }
+      yield start
       for await (const _msg of self) {
         await d.step('charge', () => 1)
         throw new Error('CRASH') // dies with 'charge' journaled and the message unacked
       }
     }
     const after: DurableProc<State, Msg, void> = async function* (self, _a, d) {
-      const s: State = d.restored ?? { done: [], total: 0 }
+      const s = d.seed
       yield s
       for await (const _msg of self) {
         await d.step('refund', () => 1) // a different first step for the same message
@@ -146,6 +148,88 @@ describe('durable', () => {
     await settle()
     expect(String(b.error)).toBe("Error: nonchalant/durable: step order drifted in 'w4' #1: step 0 was 'charge', now 'refund'")
     b[Symbol.dispose]()
+  })
+})
+
+describe('durable: the seed', () => {
+  type Item = { id: string; status: 'pending' | 'done' }
+  type Done = Cast<{ type: 'done' }>
+  const item: DurableProc<Item, Done, { id: string }> = async function* (self, _args, d) {
+    let s = d.seed
+    yield s
+    for await (const msg of self) {
+      switch (msg.type) {
+        case 'done':
+          s = { ...s, status: 'done' }
+          break
+      }
+      yield s
+    }
+  }
+
+  it('a seed made from the args starts each key, and a committed state replaces it after a restart', async () => {
+    const store = memoryStore()
+    const made: string[] = []
+    const opts = {
+      store,
+      key: (a: { id: string }) => a.id,
+      seed: ({ id }: { id: string }): Item => {
+        made.push(id)
+        return { id, status: 'pending' }
+      },
+    }
+    const a = spawn(durable(item, opts), { id: 'a' })
+    const b = spawn(durable(item, opts), { id: 'b' })
+    await settle()
+    expect([a(), b()]).toStrictEqual([{ id: 'a', status: 'pending' }, { id: 'b', status: 'pending' }])
+    a.cast({ type: 'done' })
+    await settle()
+    a[Symbol.dispose]()
+    b[Symbol.dispose]()
+
+    const again = spawn(durable(item, opts), { id: 'a' })
+    await settle()
+    expect(again()).toStrictEqual({ id: 'a', status: 'done' })
+    expect(made).toStrictEqual(['a', 'b'])      // the restart started from the commit, not the seed
+    again[Symbol.dispose]()
+  })
+
+  it('a seed of the wrong shape, or none at all, does not type-check', () => {
+    const typeChecks = (): void => {
+      const key = (a: { id: string }): string => a.id
+      // @ts-expect-error a status the state does not have
+      durable(item, { store: memoryStore(), key, seed: { id: 'x', status: 'nope' } })
+      // @ts-expect-error every durable process names where a new key starts
+      durable(item, { store: memoryStore(), key })
+    }
+    expect(typeChecks).toBeTypeOf('function')
+  })
+
+  it('a committed null is a state, not a missing one', async () => {
+    const store = memoryStore()
+    type Clear = Cast<{ type: 'clear' }>
+    const slot: DurableProc<string | null, Clear, void> = async function* (self, _args, d) {
+      let s = d.seed
+      yield s
+      for await (const msg of self) {
+        switch (msg.type) {
+          case 'clear':
+            s = null
+            break
+        }
+        yield s
+      }
+    }
+    const opts = { store, key: (): string => 'slot', seed: 'full' }
+    const first = spawn(durable(slot, opts), undefined)
+    first.cast({ type: 'clear' })
+    await settle()
+    first[Symbol.dispose]()
+
+    const second = spawn(durable(slot, opts), undefined)
+    await settle()
+    expect(second()).toBe(null)
+    second[Symbol.dispose]()
   })
 })
 
@@ -166,7 +250,7 @@ describe('durable: crash consistency', () => {
       const loaded = await store.load(key)
       const cursor = loaded?.cursor ?? 0
       const known = cursor + (await store.pending(key, cursor)).length
-      const proc = durable(workflow(log), { store: failAfter(store, budget), key: (): string => key })
+      const proc = durable(workflow(log), { store: failAfter(store, budget), key: (): string => key, seed: start })
       const p = spawn(proc, { id: key })
       for (const n of orders.slice(known)) p.cast({ type: 'order', n }) // the sender retries what was not accepted
       await settle()

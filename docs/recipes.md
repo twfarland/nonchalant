@@ -551,7 +551,7 @@ type BatchMsg =
 const idle: Batch = { status: 'idle', run: 0, at: 0, total: 0, written: 0, skipped: 0, approved: null }
 
 const batch: DurableProc<Batch, BatchMsg, { id: string; source: Source }> = async function* (self, { source }, d) {
-  let s = d.restored ?? idle
+  let s = d.seed                                // durable(batch, { …, seed: idle })
   yield s
   for await (const msg of self) {
     switch (msg.type) {
@@ -687,7 +687,7 @@ type Wallet = { balance: number | null }
 type WalletMsg = Cast<{ type: 'debit'; amount: number }>
 
 const wallet: DurableProc<Wallet, WalletMsg, { id: string }> = async function* (self, { id }, d) {
-  let s = d.restored ?? { balance: null }
+  let s = d.seed                                // durable(wallet, { …, seed: { balance: null } })
   yield s
   for await (const msg of self) {
     switch (msg.type) {

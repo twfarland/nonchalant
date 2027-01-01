@@ -14,7 +14,7 @@ import type { Cast, Process, Proc } from '@nonchalant/core'
 import { durable, memoryStore, scheduler } from '@nonchalant/durable'
 import type { Store } from '@nonchalant/durable'
 import { connect, decodeClient, decodeHost, expose, type Transport, type TransportHandlers } from '@nonchalant/wire'
-import { emptyLedger, job, ledger, type Clock, type JobMsg, type JobSchema, type JobState, type LedgerMsg, type LedgerState, type Site } from './job.ts'
+import { emptyLedger, idleJob, job, ledger, type Clock, type JobMsg, type JobSchema, type JobState, type LedgerMsg, type LedgerState, type Site } from './job.ts'
 
 export const JOB_ID = 'import'
 
@@ -165,7 +165,7 @@ export function rig(clock: Clock, store: Store = memoryStore()): Rig {
   const state = cell<CableState>({ plugged: true, up: false })
   const link = cable((s) => state.cast(s), (dir, data) => wireTape.cast({ dir, data }))
   // a record takes about a second; a message unacknowledged for three is presumed abandoned
-  const run = durable(job, { store, key: (a: { id: string }) => a.id, now: clock.now, redeliverAfter: 3000 })
+  const run = durable(job, { store, key: (a: { id: string }) => a.id, seed: idleJob, now: clock.now, redeliverAfter: 3000 })
 
   // what dies with the worker: its registry, the processes in it, its scheduler, the host half of the wire
   let worker: { stop(): void; job(): Process<JobState | undefined, JobMsg> } | undefined

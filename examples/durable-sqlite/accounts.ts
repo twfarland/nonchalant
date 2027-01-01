@@ -9,6 +9,8 @@ import type { DurableTxProc } from '@nonchalant/durable'
 
 export type Account = { deposits: number; total: number }
 
+export const emptyAccount: Account = { deposits: 0, total: 0 }
+
 export type AccountMsg =
   | Cast<{ type: 'deposit'; id: string; amount: number }>
   | Call<{ type: 'read'; callId: string }, number>
@@ -20,7 +22,7 @@ export const TABLES = `
 
 /** One row in `applied` per deposit, written in the transaction that records the step. */
 export const account: DurableTxProc<Account, AccountMsg, { id: string }, DatabaseSync> = async function* (self, { id }, d) {
-  let s = d.restored ?? { deposits: 0, total: 0 }
+  let s = d.seed
   yield s
   for await (const msg of self) {
     switch (msg.type) {

@@ -7,7 +7,7 @@ import { spawn } from '@nonchalant/core'
 import type { Process } from '@nonchalant/core'
 import { durable, memoryStore } from '@nonchalant/durable'
 import type { Store } from '@nonchalant/durable'
-import { agent, type AgentMsg, type AgentState, type Tools } from './agent.ts'
+import { agent, initialAgent, type AgentMsg, type AgentState, type Tools } from './agent.ts'
 import { stubModel, type Model, type Plan, type ToolSpec } from './llm.ts'
 import { approvals, calc, evaluate, search } from './tools.ts'
 
@@ -48,7 +48,7 @@ const counted = (): Model & { plans: number } => {
 }
 
 const run = (store: Store, id: string, model: Model, kit: Tools): Process<AgentState | undefined, AgentMsg> =>
-  spawn(durable(agent, { store, key: (a: { id: string }) => a.id }), { id, model, tools: kit })
+  spawn(durable(agent, { store, key: (a: { id: string }) => a.id, seed: initialAgent }), { id, model, tools: kit })
 
 describe('the agent loop', () => {
   it('reaches for a tool, then answers from what came back', async () => {

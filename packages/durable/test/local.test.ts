@@ -17,10 +17,12 @@ interface Hooks {
   after?: () => Promise<void>
 }
 
+const full: Wallet = { balance: 100 }
+
 /** Debits row 'a' (starting at 100) and counts, per debit id, how many times the write was applied. */
 const wallet = (hooks: Hooks = {}): DurableTxProc<Wallet, Debit, void, MemoryTx> =>
   async function* (self, _args, d) {
-    let s = d.restored ?? { balance: 100 }
+    let s = d.seed
     yield s
     for await (const msg of self) {
       await hooks.before?.()
@@ -49,13 +51,13 @@ const gate = (): { wait: () => Promise<void>; open: () => void } => {
 describe('d.local', () => {
   it('writes once when the host dies after the transaction committed, and the replay returns the recorded result', async () => {
     const store = memoryTxStore()
-    const first = spawn(durable(wallet({ after: never }), { store, key }), undefined)
+    const first = spawn(durable(wallet({ after: never }), { store, key, seed: full }), undefined)
     first.cast({ type: 'debit', id: 'd1', amount: 10 })
     await settle()
     expect(store.table('applied').get('d1')).toBe(1)
     first[Symbol.dispose]() // dies holding the message: nothing committed but the local step
 
-    const second = spawn(durable(wallet(), { store, key }), undefined)
+    const second = spawn(durable(wallet(), { store, key, seed: full }), undefined)
     await settle()
     expect(second()).toStrictEqual({ balance: 90 })
     expect(store.table('applied').get('d1')).toBe(1)
@@ -66,7 +68,7 @@ describe('d.local', () => {
 
   it('a throw inside fn rolls its rows back and counts as an attempt; the last attempt dead-letters the message with nothing written', async () => {
     const store = memoryTxStore()
-    const opts = { store, key, maxAttempts: 2 }
+    const opts = { store, key, seed: full, maxAttempts: 2 }
     const first = spawn(durable(wallet(), opts), undefined)
     first.cast({ type: 'debit', id: 'bad', amount: -5 })
     await settle()
@@ -94,7 +96,7 @@ describe('d.local', () => {
         })
       }
     }
-    const p = spawn(durable(sneaky, { store, key }), undefined)
+    const p = spawn(durable(sneaky, { store, key, seed: 0 }), undefined)
     p.cast({ type: 'debit', id: 'd1', amount: 1 })
     await settle()
     expect(String(p.error)).toBe("Error: nonchalant/durable: local step 'async' returned a promise; its transaction cannot span an await")
@@ -105,7 +107,7 @@ describe('d.local', () => {
   it('a superseded activation’s local step is refused before fn runs, and the activation ends without crashing', async () => {
     const store = memoryTxStore()
     const g = gate()
-    const p = spawn(durable(wallet({ before: g.wait }), { store, key }), undefined)
+    const p = spawn(durable(wallet({ before: g.wait }), { store, key, seed: full }), undefined)
     p.cast({ type: 'debit', id: 'd1', amount: 10 })
     await settle()
     await store.load('k') // another host claims the key mid-message
@@ -119,7 +121,7 @@ describe('d.local', () => {
 
   it('throws on a store that is not transactional, for code that got past the types', async () => {
     const untyped = wallet() as unknown as DurableProc<Wallet, Debit, void>
-    const p = spawn(durable(untyped, { store: memoryStore(), key }), undefined)
+    const p = spawn(durable(untyped, { store: memoryStore(), key, seed: full }), undefined)
     p.cast({ type: 'debit', id: 'd1', amount: 10 })
     await settle()
     expect(String(p.error)).toBe("Error: nonchalant/durable: local step 'debit' needs a TransactionalStore")
@@ -131,7 +133,7 @@ describe('d.local', () => {
 type Note = Call<{ type: 'note'; id: string; callId: string }, number>
 
 const notes: DurableProc<string[], Note, void> = async function* (self, _args, d) {
-  let s = d.restored ?? []
+  let s = d.seed
   yield s
   for await (const msg of self) {
     s = [...s, msg.id]
@@ -143,7 +145,7 @@ const notes: DurableProc<string[], Note, void> = async function* (self, _args, d
 /** Debits, then tells the receiver under the notify step's callId. */
 const notifying = (rx: Process<string[] | undefined, Note>): DurableTxProc<Wallet, Debit, void, MemoryTx> =>
   async function* (self, _args, d) {
-    let s = d.restored ?? { balance: 100 }
+    let s = d.seed
     yield s
     for await (const msg of self) {
       const balance = await d.local('debit', (tx) => {
@@ -163,7 +165,7 @@ describe('d.local, then a call to another process', () => {
     const rxInner = memoryStore()
     let journaled = 0
     const rxStore: Store = { ...rxInner, append: (...a) => (journaled++, rxInner.append(...a)) }
-    const rx = spawn(durable(notes, { store: rxStore, key: () => 'rx' }), undefined)
+    const rx = spawn(durable(notes, { store: rxStore, key: () => 'rx', seed: [] }), undefined)
 
     const inner: MemoryTxStore = memoryTxStore()
     let died = false
@@ -177,13 +179,13 @@ describe('d.local, then a call to another process', () => {
         return inner.putStep(k, epoch, seq, index, name, result, wakeAt)
       },
     }
-    const first = spawn(durable(notifying(rx), { store, key }), undefined)
+    const first = spawn(durable(notifying(rx), { store, key, seed: full }), undefined)
     first.cast({ type: 'debit', id: 'd1', amount: 10 })
     await settle()
     expect(String(first.error)).toBe('Error: host died')
     expect(rx()).toStrictEqual(['d1'])
 
-    const second = spawn(durable(notifying(rx), { store, key }), undefined)
+    const second = spawn(durable(notifying(rx), { store, key, seed: full }), undefined)
     await settle()
     expect(second()).toStrictEqual({ balance: 90 })
     expect(inner.table('applied').get('d1')).toBe(1)
@@ -208,7 +210,7 @@ export const typeChecks = (): void => {
     await d.local('w', async () => 1)
     yield 0
   }
-  durable(plain, { store: memoryTxStore(), key }) // a plain body runs on a transactional store
+  durable(plain, { store: memoryTxStore(), key, seed: 0 }) // a plain body runs on a transactional store
   // @ts-expect-error a body with local steps needs a transactional store
-  durable(sync, { store: memoryStore(), key })
+  durable(sync, { store: memoryStore(), key, seed: 0 })
 }
