@@ -494,6 +494,20 @@ describe('node host hardening', () => {
     await host.close()
   })
 
+  it('serve\'s calls keeps a call member sent as a cast from crashing a process with no scope', async () => {
+    const host = await serve({ receipts: define(receipts) }, { calls: { receipts: ['receipt'] } })
+    const c = await rawSocket(host.url)
+    c.send({ op: 'lookup', ref: 'r1', name: 'receipts', v: 3 })
+    await until(() => c.received.length === 1)
+    c.send({ op: 'cast', ref: 'r1', msg: { type: 'receipt', callId: 'x' } })
+    c.send({ op: 'call', ref: 'r1', id: 1, msg: { type: 'receipt', callId: 'y' } })
+    await until(() => c.received.some((m) => m['op'] === 'reply'))
+    expect(c.received.filter((m) => m['op'] !== 'yield')).toStrictEqual([{ op: 'reply', ref: 'r1', id: 1, value: expect.stringContaining('"y"') }])
+    c.ws.close()
+    await until(() => host.sessions() === 0)
+    await host.close()
+  })
+
   it('messageRate raises for a call past a connection\'s burst, and answers the ones within it', async () => {
     const host = await serve({ receipts: define(receipts) }, { messageRate: { max: 1, perMs: 600_000, burst: 2 } })
     const c = await rawSocket(host.url)

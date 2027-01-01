@@ -45,6 +45,14 @@ export interface ServeOpts<S extends { [K in keyof S]: Definition<unknown, unkno
    */
   scope?: (request: IncomingMessage, reg: RegistryHandle<S>) => Exposable | Promise<Exposable>
   /**
+   * The message types that are calls, per schema name (`[]` for none): a cast
+   * of a listed type is dropped and a call of any other type raises, so a
+   * client cannot hand a body a call member with no one to reply to. Applies
+   * to every connection whose gateway declares no `calls` of its own. A name
+   * left out is unchecked — nothing at run time says which types are calls.
+   */
+  calls?: { readonly [K in keyof S]?: readonly string[] }
+  /**
    * Cap on concurrently watched refs per connection; a lookup past it raises
    * to that client. Watched entries are never evicted, so this is what bounds
    * the memory one connection can hold. Default 1000; `Infinity` for no cap.

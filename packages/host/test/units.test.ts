@@ -368,6 +368,18 @@ describe('sessionGate', () => {
     expect(looked).toStrictEqual([['cart', { id: 1 }]])
   })
 
+  it('takes serve’s calls when the gateway declares none', () => {
+    const { gate } = gateOf()
+    const s = sessionGate(gate, () => true, () => true, { cart: ['checkout'] })
+    expect(s.calls).toStrictEqual({ cart: ['checkout'] })
+  })
+
+  it('keeps the gateway’s own calls over serve’s', () => {
+    const { gate } = gateOf({ calls: { cart: [] } })
+    const s = sessionGate(gate, () => true, () => true, { cart: ['checkout'] })
+    expect(s.calls).toStrictEqual({ cart: [] })
+  })
+
   it('an empty client bucket raises without spending a host token', () => {
     const { gate, looked } = gateOf()
     let host = 0

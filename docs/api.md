@@ -325,6 +325,7 @@ The Node WebSocket host. [Hosting safely](hosting.md) is the guide.
 | `allowedOrigins` | loopback origins and clients with no `Origin` | Array of origins, or an `OriginPolicy`. An array rejects clients with no `Origin`. |
 | `authorize` | allow | Authenticates the schema request and the upgrade. |
 | `scope` | the shared registry | `(request, reg) => Exposable \| Promise<Exposable>`: builds the gateway each connection's lookups and messages go through, once per connection, after `authorize`. Throwing rejects the upgrade (500). |
+| `calls` | none | `{ [name in the schema]?: readonly string[] }`: the message types that are calls, for every connection whose gateway declares no `calls` of its own (see `Exposable.calls`). |
 | `maxPayloadBytes` | 1 MiB | Larger client messages close the connection (code 1009). |
 | `maxWatchesPerConnection` | 1000 (`Infinity` for no cap) | Lookups past it raise to that client. |
 | `lookupRate` | `{ max: 100, perMs: 10_000, burst: max(1000, maxWatchesPerConnection) }` | Token bucket for one client's lookups (its scope's `principal`, else its remote address), kept across its reconnects; one with no token left raises to that client. |

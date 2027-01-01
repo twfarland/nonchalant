@@ -117,7 +117,7 @@ export async function serve<S extends { [K in keyof S]: Definition<unknown, unkn
     const gate: Exposable = scopes.get(request) ?? reg
     const key = clientKey(gate.principal, request.socket.remoteAddress)
     const takeOwn = key === undefined ? bucket(limits.lookupRate) : () => takeClient(key, Date.now())
-    const session = sessionGate(gate, takeOwn, takeTotal)
+    const session = sessionGate(gate, takeOwn, takeTotal, opts?.calls as Exposable['calls'])
     openSession(ws, session, limits, sessions)
   })
 

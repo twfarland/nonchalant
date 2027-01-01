@@ -139,8 +139,11 @@ drops a cast of a call type and answers a call of any other type with a
 (`wire.edges.test.ts`: `declared calls refuse …`). A name left out is not
 checked, because nothing at run time says which of its types are calls: a
 client can then crash a body that replies to every case it is sent, so
-declare `calls` for every name a client may reach. `admit`'s `op` can make
-the same check by hand.
+declare `calls` for every name a client may reach. A gateway declares them
+as its `calls`; with no `scope`, pass them to `serve` as its `calls` option,
+which applies to every connection whose gateway declares none
+(`host.test.ts`: `serve's calls keeps a call member …`). `admit`'s `op` can
+make the same check by hand.
 
 ## Durable call ids
 

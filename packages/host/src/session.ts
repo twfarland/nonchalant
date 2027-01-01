@@ -53,6 +53,7 @@ export const sessionGate = (
   gate: Exposable,
   takeClient: () => boolean,
   takeTotal: () => boolean,
+  calls?: Exposable['calls'],
 ): Exposable => {
   const session: Exposable = {
     lookup: (name, ...args) => {
@@ -65,7 +66,8 @@ export const sessionGate = (
   }
   const admit = gate.admit?.bind(gate)
   if (admit !== undefined) session.admit = admit
-  if (gate.calls !== undefined) session.calls = gate.calls
+  const declared = gate.calls ?? calls
+  if (declared !== undefined) session.calls = declared
   return session
 }
 
