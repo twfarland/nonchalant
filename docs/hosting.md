@@ -113,18 +113,34 @@ const host = await serve(definitions, {
         return reg.lookup('room', { name: session.team })
       },
       admit: (_name, msg) => admitPost(msg, session.displayName),
+      calls: { room: [] },
       principal: session.userId,
     }
   },
 })
 ```
 
-`admit(name, msg)` receives the schema name the ref was looked up under and
+`admit(name, msg, { op })` receives the schema name the ref was looked up
+under, the message, and whether it came as a `'cast'` or a `'call'`, and
 returns the message to deliver, a replacement for it, or `undefined` to refuse.
 A refused call rejects on the client with a `WireError`; a refused cast is
 dropped. Returning a replacement is how a server stamps facts the client must
 not choose, such as the sender of a chat line, so they come from the session
 rather than from the message. A throwing `admit` counts as a refusal.
+
+A client also chooses whether a message arrives as a cast or a call, and the
+two are not interchangeable. A call member sent as a cast reaches a `case`
+that calls `msg.reply`, with no one to reply to; a cast member sent as a call
+reaches a `case` that never replies, so the call waits until the process
+ends. `calls` lists, per schema name, the message types the process answers
+as calls (its `Call<…>` members; `[]` for none). For a listed name the host
+drops a cast of a call type and answers a call of any other type with a
+`WireError` (`message refused: not a call`), before `admit` runs
+(`wire.edges.test.ts`: `declared calls refuse …`). A name left out is not
+checked, because nothing at run time says which of its types are calls: a
+client can then crash a body that replies to every case it is sent, so
+declare `calls` for every name a client may reach. `admit`'s `op` can make
+the same check by hand.
 
 ## Durable call ids
 
@@ -151,8 +167,8 @@ under.
 The host applies these per connection, or per client where noted:
 
 - `maxWatchesPerConnection` caps the number of refs a connection may watch;
-  lookups beyond the cap return an error. The default is 1000, above the
-  lookup burst, so a page load fits; pass `Infinity` for no cap. Watched
+  lookups beyond the cap return an error. The default is 1000, the same as
+  the lookup burst, so a page load fits; pass `Infinity` for no cap. Watched
   entries are never evicted, so without a cap one connection could hold
   processes open at the lookup rate for as long as it stays connected.
 - `lookupRate` caps how fast one client may look processes up. Each
@@ -160,11 +176,17 @@ The host applies these per connection, or per client where noted:
   the registry by looking up `cart` with a thousand different arguments.
   The rate is a token bucket: `max` tokens refill evenly over each `perMs`,
   and up to `burst` of them can be held at once. The default is 100 per 10
-  seconds with a burst of 500. The burst exists for page loads: a page that
-  looks up a few hundred remote refs when it opens gets them all at once,
-  and after that the client is held to 10 lookups a second. Lookups with
-  no token left return an error. A scoped gateway that derives arguments from
-  the session removes the problem for its names entirely.
+  seconds with a burst of 1000, or of `maxWatchesPerConnection` when that is
+  larger. The burst exists for page loads and reconnects: a page that looks
+  up a full watch cap of refs when it opens, or looks them all up again after
+  a reconnect, gets them at once, and after that the client is held to 10
+  lookups a second. A lookup with no token left raises with `retry: true`,
+  and the client looks that ref up again after a backoff (1 s doubling to
+  8 s, jittered; `connect`'s `lookupRetry` sets the base), so refs past a
+  burst catch up rather than staying stale until the next reconnect
+  (`wire.edges.test.ts`: `refs a rate limit refused catch up by backoff …`).
+  A scoped gateway that derives arguments from the session removes the
+  problem for its names entirely.
 
   The bucket belongs to the client, not the connection, so reconnecting does
   not refill it: otherwise one client could drain `totalLookupRate` (below)
@@ -176,6 +198,15 @@ The host applies these per connection, or per client where noted:
   new bucket starts full. Behind a reverse proxy every connection shares the
   proxy's address, so there `scope` should return a principal (the user's
   id, or the forwarded client address) or the whole site shares one bucket.
+- `maxCallsPerConnection` (default 256) caps a connection's calls delivered
+  and not yet answered. A call past it raises `call limit reached` to that
+  client before reaching any process, so one client cannot pile up calls
+  behind a slow process without bound.
+- `messageRate` caps a connection's casts and calls together, as a token
+  bucket: 200 per second with a burst of 1000 by default. Every cast and call
+  spends a token; with none left a cast is dropped and a call raises
+  `message rate exceeded`. It is per connection, so size it for the busiest
+  legitimate client (a drag that casts every frame, say).
 - `maxBufferedBytes` (default 8 MiB) bounds what the host queues for a client
   that is not reading. Past it the host terminates the socket rather than
   growing its memory. Nothing is lost by terminating: the client reconnects,
@@ -206,7 +237,7 @@ limit multiplies with the number of connections:
   [Processes on the server](server.md)). Pass `Infinity` for no cap.
 
 `packages/host/test/host.test.ts` checks the burst default, the watch cap
-default, that reconnecting does not refill a client's bucket, that principals
+default, the call cap default, the message rate, that reconnecting does not refill a client's bucket, that principals
 sharing an address keep separate buckets, the shared bucket across several
 connections, and the registry cap; `packages/host/test/units.test.ts` checks
 the bucket arithmetic and the client table on their own.
@@ -293,13 +324,18 @@ test that enforces it:
 | layer | default | what it stops | enforced by |
 |---|---|---|---|
 | `host` | `'127.0.0.1'` | Connections from any other machine. | `host.test.ts`: `listens on loopback only by default, and url names the bound address` |
+| request target | must parse as a URL | A request line such as `GET http://[` crashing the host before any check runs: an upgrade is refused with 400, any other request goes to the app's handlers (404 on the host's own server). | `host.test.ts`: `a request target that is not a URL is a 400 for an upgrade …`; `units.test.ts`: `pathnameOf` |
 | `allowedOrigins` | loopback pages and no-Origin clients | A page on another site (or a rebinding one) opening a socket from its visitor's browser. | `host.test.ts`: `with no allowedOrigins, accepts loopback pages and clients without an Origin, and refuses other sites`; `units.test.ts`: `loopbackOrigin` |
 | `authorize` | none | Connections and `GET /schema` without a credential. A throwing `authorize` is a 500, and a client that drops mid-check cannot crash the host. | `host.test.ts`: `checks browser origins and authorization before accepting a connection`, `an authorize that throws is a 500 …`, `a client that resets its socket while authorize is pending does not crash the host` |
 | `scope` | every connection shares the registry | A client naming another user's process: the server chooses the arguments. | `host.test.ts`: `scope gives each connection its own lookup gateway closed over the request` |
 | message check and `admit` | objects with a string `type` only; no `admit` | A malformed message crashing a process everyone watches; a client stamping facts (a sender) it must not choose. | `packages/wire/test/wire.edges.test.ts`: `a message that is not an object with a string type never reaches the process`, `admit refuses a malformed message …`, `admit can replace a message …` |
+| `calls` | unchecked | A call member sent as a cast crashing a body that replies to it; a cast member sent as a call waiting forever for a reply. | `packages/wire/test/wire.edges.test.ts`: `declared calls refuse a call member sent as a cast …`, `admit is told whether a message came as a cast or a call` |
 | `principal` | a random one per connection | One client reading or colliding with another's durable call answers by reusing a `callId`. | `host.test.ts`: `client callIds are namespaced per connection unless scope names a principal` |
-| `lookupRate`, `totalLookupRate` | 100 per 10 s (burst 500) per client; 1000 per s (burst 10 000) in all | A client, or many, filling the registry with spawns. | `host.test.ts`: `the default per-connection burst …`, `reconnecting does not refill …`, `totalLookupRate bounds …` |
+| `lookupRate`, `totalLookupRate` | 100 per 10 s (burst 1000, or the watch cap if larger) per client; 1000 per s (burst 10 000) in all | A client, or many, filling the registry with spawns. Refusals are retryable, so a client's refs past a burst catch up by backoff. | `host.test.ts`: `the default per-connection burst …`, `reconnecting does not refill …`, `totalLookupRate bounds …`; `wire.edges.test.ts`: `refs a rate limit refused catch up by backoff …` |
 | `maxWatchesPerConnection` | 1000 | One connection pinning processes open without bound. | `host.test.ts`: `caps a connection at 1000 watched refs by default; the 1001st raises` |
+| `maxCallsPerConnection` | 256 | One connection piling up unanswered calls. | `host.test.ts`: `caps a connection at 256 unanswered calls by default; the 257th raises with its id` |
+| `messageRate` | 200 per s (burst 1000) per connection | One connection flooding a shared process with casts and calls. | `host.test.ts`: `messageRate raises for a call past a connection's burst …`; `wire.edges.test.ts`: `messageRate drops a cast and raises for a call …` |
+| reply encoding | a reply that is not JSON raises to its caller | A process replying with a BigInt or a cycle leaving the call hanging and an unhandled rejection in the host. | `wire.edges.test.ts`: `replies that are not JSON reject that call with a raise for its id …` |
 | `maxEntries` | 10 000 | Unwatched processes accumulating. | `host.test.ts`: `maxEntries evicts the least recently looked-up unwatched entry` |
 | `maxPayloadBytes` | 1 MiB | One frame exhausting memory on the way in. | `host.test.ts`: `a message over maxPayloadBytes closes the connection with 1009` |
 | `maxBufferedBytes` | 8 MiB | A client that stops reading growing the host's outbound queue. | `host.test.ts`: `a client that stops reading is terminated …` |
@@ -332,7 +368,7 @@ By deployment shape:
   every connection arrives from the proxy's address. TLS and connection
   limits live at the proxy.
 - **Internet-facing, no proxy.** Set `host`, `allowedOrigins`, `authorize`,
-  and `scope` with `principal` and `admit`, as `examples/shared-cart/server.ts`
+  and `scope` with `principal`, `admit`, and `calls`, as `examples/shared-cart/server.ts`
   does. Terminate TLS with an HTTPS `server`, and bound connection counts in
   the operating system or a firewall, since the host does not.
 

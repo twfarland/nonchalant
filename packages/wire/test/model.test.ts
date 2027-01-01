@@ -14,7 +14,7 @@ import { readTrace, type Value } from '../../../test/itf.ts'
 import { connect } from '../src/client.ts'
 import { expose } from '../src/host.ts'
 import { decodeClient, decodeHost, isRecord, type ClientMsg, type HostMsg } from '../src/protocol.ts'
-import { memoryPair, type Transport } from '../src/transport.ts'
+import { memoryPair, type Transport, type TransportHandlers } from '../src/transport.ts'
 import { hostView, logProc, type LogMsg, type Logs, type LogState } from './log.ts'
 
 /** The model's Q in its `small` instance (wire.qnt), which every committed trace comes from. */
@@ -94,12 +94,16 @@ const replay = async (file: string): Promise<number> => {
   const steps = readTrace(file)
   const link = memoryPair({ manual: true, disconnected: true })
   let closing = false
+  let clientHandlers: TransportHandlers | undefined
   // a socket that is closing drops what the client sends; neither end has seen close yet
   const clientEnd: Transport = {
     send: (data) => {
       if (!closing) link.client.send(data)
     },
-    subscribe: (h) => link.client.subscribe(h),
+    subscribe: (h) => {
+      clientHandlers = h
+      return link.client.subscribe(h)
+    },
   }
   const view = hostView()
   const reg = registry({ log: define(logProc(view)) })
@@ -166,6 +170,9 @@ const replay = async (file: string): Promise<number> => {
           break
         case 'Reconnect':
           link.reconnect()
+          break
+        case 'Reopen':
+          clientHandlers!.open!() // a bus host announcing: open with no close before it
           break
         case 'Idle':
           break

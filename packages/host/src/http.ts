@@ -8,12 +8,19 @@ import type { Duplex } from 'node:stream'
 import { PROTOCOL } from '@nonchalant/wire'
 import type { OriginPolicy } from './types.ts'
 
-export type UpgradeStatus = 401 | 403 | 404 | 500
+export type UpgradeStatus = 400 | 401 | 403 | 404 | 500
 
-export const pathnameOf = (request: IncomingMessage): string =>
-  new URL(request.url ?? '/', 'http://localhost').pathname
+/** The request target's path, or null when it is not a URL at all (`http://[`): the parser passes such targets on. */
+export const pathnameOf = (request: IncomingMessage): string | null => {
+  try {
+    return new URL(request.url ?? '/', 'http://localhost').pathname
+  } catch {
+    return null
+  }
+}
 
 const REASONS: Record<UpgradeStatus, string> = {
+  400: 'Bad Request',
   401: 'Unauthorized',
   403: 'Forbidden',
   404: 'Not Found',
@@ -65,14 +72,16 @@ export const originAllowed = async (
       ? await policy(origin, request)
       : origin !== undefined && policy.includes(origin)
 
-/** Why an upgrade is refused, or undefined to accept it. The first failing check decides. */
+/** Why an upgrade is refused, or undefined to accept it. The first failing check decides: target, path, origin, authorization. */
 export async function screenUpgrade(
   request: IncomingMessage,
   path: string,
   policy: readonly string[] | OriginPolicy | undefined,
   authorize: (request: IncomingMessage) => Promise<boolean>,
 ): Promise<UpgradeStatus | undefined> {
-  if (pathnameOf(request) !== path) return 404
+  const pathname = pathnameOf(request)
+  if (pathname === null) return 400
+  if (pathname !== path) return 404
   const origin = typeof request.headers.origin === 'string' ? request.headers.origin : undefined
   if (!await originAllowed(policy, origin, request)) return 403
   if (!await authorize(request)) return 401
@@ -84,7 +93,7 @@ export const notFound: RequestListener = (_req, res) => {
   res.end()
 }
 
-/** GET /schema serves the name whitelist and a throwing authorize is a 500; any other request goes to `otherwise`. */
+/** GET /schema serves the name whitelist and a throwing authorize is a 500; any other request, a target that is not a URL included, goes to `otherwise`. */
 export const schemaRoute = (
   names: readonly string[],
   authorize: (request: IncomingMessage) => Promise<boolean>,

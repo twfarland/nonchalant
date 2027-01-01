@@ -1,0 +1,16 @@
+{
+  "description": "cast and call are not interchangeable: a cast of one of the counter's calls is dropped, a call of one of its casts raises with its id, and the process survives both",
+  "steps": [
+    { "recv": { "op": "lookup", "ref": "r1", "name": "counter", "v": 3, "args": { "start": 5 } } },
+    { "expect": "yield", "ref": "r1", "state": { "n": 5 }, "full": true },
+    { "recv": { "op": "cast", "ref": "r1", "msg": { "type": "get" } } },
+    { "recv": { "op": "cast", "ref": "r1", "msg": { "type": "reset" } } },
+    { "recv": { "op": "call", "ref": "r1", "id": 1, "msg": { "type": "add", "n": 1 } } },
+    { "expect": "raise", "ref": "r1", "id": 1 },
+    { "recv": { "op": "call", "ref": "r1", "id": 2, "msg": { "type": "stop" } } },
+    { "expect": "raise", "ref": "r1", "id": 2 },
+    { "recv": { "op": "call", "ref": "r1", "id": 3, "msg": { "type": "get" } } },
+    { "expect": { "op": "reply", "ref": "r1", "id": 3, "value": { "n": 5 } } },
+    { "recv": { "op": "exit", "ref": "r1" } }
+  ]
+}

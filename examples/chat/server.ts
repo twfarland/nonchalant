@@ -9,6 +9,8 @@
 //   server-chosen guest name), and room args are checked before any spawn
 // - admit: every post is rebuilt with that identity as `from`, so a client
 //   can neither speak as someone else nor crash a room with a malformed line
+// - calls: a room answers no calls, so a call to one raises at once instead
+//   of waiting on a reply no case will send
 //
 // A real app resolves identity from its session instead, and adds `authorize`.
 
@@ -53,6 +55,7 @@ const host = await serve({ room: define(room, { evict: 3_600_000 }) }, {
         return reg.lookup('room', roomArgs(args))
       },
       admit: (_name, msg) => admitPost(msg, from),
+      calls: { room: [] },
     }
   },
   maxWatchesPerConnection: 64,

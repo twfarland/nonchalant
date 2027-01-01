@@ -132,13 +132,17 @@ arrives as a `WireError`, whose `detail` is the JSON the host sent (at least
 | the facade was disposed | `true` | reject: `process disposed` |
 | lookup of a name not in the host's schema | `true` / `WireError` | reject |
 | lookup past the host's watch cap | `true` / `WireError('watch limit reached')` | reject |
-| lookup past the host's rate limit | `true` / `WireError('lookup rate exceeded')` | reject |
+| lookup past the host's rate limit | `true` / `WireError('lookup rate exceeded')`, marked `retry: true`; the client looks it up again after a backoff (`lookupRetry`) | reject |
 | lookup past the host's rate limit across all connections | `true` / `WireError('host lookup rate exceeded')` | reject |
 | lookup with a different protocol revision | `true` / `WireError('protocol mismatch: host speaks 3, lookup carried …')` | reject |
 | a call whose message is not an object with a string `type` | unchanged | that call rejects: `invalid message: expected an object with a string type` |
 | a call the gateway's `admit` refused (returned `undefined` or threw) | unchanged | that call rejects: `message refused` |
 | a call on a ref the host is not watching | unchanged | that call rejects: `no such process` |
 | a call to a process that accepts no calls | unchanged | that call rejects: `not callable` |
+| a call whose type the gateway's `calls` does not list for that name | unchanged | that call rejects: `message refused: not a call` |
+| a call past the session's `maxCalls`, or past its `messageRate` | unchanged | that call rejects with the host's error |
+| a reply the host cannot encode as JSON (a BigInt, a cycle) | unchanged | that call rejects with the encoding error |
+| the transport reopened without closing first (a BroadcastChannel host announcing again) | unchanged | reject: `transport reopened` |
 
 A dropped connection is not terminal. On reconnect the client looks every live
 process up again, receives its full state, and diffs it against the value it
@@ -206,9 +210,10 @@ can go wrong:
   (default `console.error`) and the pass goes on. A key whose wake failed
   comes due again once its lease runs out, and a failed `due` is retried on the
   next pass. `scheduler({ limit })` below 1 throws
-  `nonchalant/durable: scheduler limit must be at least 1` at once. A pass that
+  `nonchalant/durable: scheduler limit must be at least 1` at once, and a
+  `lease` that is not a positive finite duration throws likewise. A pass that
   fetches exactly `limit` keys fetches again, so a limit below 1 would never
-  finish.
+  finish; it stops once a fetch brings no key it has not already woken.
 - **A snapshot from another version.** A key committed under a different
   `version` is passed through `migrate(old, from)` on load. With no `migrate`,
   the process crashes on activation with

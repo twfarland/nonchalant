@@ -80,7 +80,13 @@ export async function serve<S extends { [K in keyof S]: Definition<unknown, unkn
   const wss = new WebSocketServer({ noServer: true, maxPayload: opts?.maxPayloadBytes ?? 1 << 20 })
 
   const upgrade = (otherwise: UpgradeListener): UpgradeListener => (request, socket, head) => {
-    if (pathnameOf(request) !== path) {
+    const pathname = pathnameOf(request)
+    if (pathname === null) {
+      // a throw here would be uncaught in the server's listener, before any authorization
+      rejectUpgrade(socket, 400)
+      return
+    }
+    if (pathname !== path) {
       otherwise(request, socket, head)
       return
     }

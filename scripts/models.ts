@@ -39,11 +39,13 @@ const CHECKS: Check[] = [
   { name: 'durable-double-reply', file: 'packages/durable/spec/durable_bugs.qnt', main: 'buggyDoubleReply', step: 'faultyStep', invariant: 'safety', steps: 40, depth: 0, broken: true },
   { name: 'durable-latest-strands', file: 'packages/durable/spec/durable_bugs.qnt', main: 'buggyLatestStrands', step: 'faultyStep', invariant: 'safety', steps: 40, depth: 0, broken: true },
   { name: 'durable-fenced-crash', file: 'packages/durable/spec/durable_bugs.qnt', main: 'buggyFencedCrash', step: 'faultyStep', invariant: 'safety', steps: 40, depth: 0, broken: true },
+  { name: 'durable-evict-mid-append', file: 'packages/durable/spec/durable_bugs.qnt', main: 'buggyEvictMidAppend', step: 'faultyStep', invariant: 'safety', steps: 40, depth: 0, broken: true },
   { name: 'durable-latest-skips-started', file: 'packages/durable/spec/durable_bugs.qnt', main: 'buggyLatestSkipsStarted', invariant: 'safety', steps: 60, depth: 0, broken: true },
   { name: 'durable-plain-local-write', file: 'packages/durable/spec/durable_tx.qnt', main: 'durable_tx', init: 'initPlain', step: 'faultyStepTx', invariant: 'localExactlyOnce', steps: 30, depth: 0, broken: true },
   { name: 'durable-cast-notify', file: 'packages/durable/spec/durable_tx.qnt', main: 'durable_tx', init: 'initCastNotify', step: 'faultyStepTx', invariant: 'notifiedOnce', steps: 30, depth: 0, broken: true },
   { name: 'durable-send-inside', file: 'packages/durable/spec/durable_tx.qnt', main: 'durable_tx', init: 'initSendInside', step: 'faultyStepTx', invariant: 'notifiedAfterCommit', steps: 30, depth: 0, broken: true },
   { name: 'wire-leaky', file: 'packages/wire/spec/quint/wire.qnt', main: 'leaky', invariant: 'safety', steps: 40, depth: 0, broken: true },
+  { name: 'wire-orphaning', file: 'packages/wire/spec/quint/wire.qnt', main: 'orphaning', invariant: 'safety', steps: 40, depth: 0, broken: true },
 ]
 
 const [mode, ...rest] = process.argv.slice(2)

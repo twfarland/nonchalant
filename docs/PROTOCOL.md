@@ -97,7 +97,9 @@ The reference implementation emits `{ message, id? }`; hosts may add fields.
 A lookup for a name outside the schema MUST answer with a process-level raise,
 as MUST a lookup with the wrong `v`. A lookup a host refuses for resource
 reasons (a per-session watch cap or lookup rate, for example) answers the same
-way. The ref never becomes watched.
+way. The ref never becomes watched. A refusal that asking again later may pass
+(a rate limit) carries `retry: true`; the reference client then sends the
+lookup again after a backoff instead of leaving the ref stale.
 
 ## Semantics
 
@@ -118,6 +120,9 @@ way. The ref never becomes watched.
   reference host runs the gateway's `admit`; see [Hosting safely](hosting.md)).
   A refused call raises with its id and a refused cast is dropped, so one
   client's malformed message never reaches a process other clients watch.
+  The reference host also refuses a cast of a type the gateway lists as a
+  call, and a call of a type it does not (`calls`), and caps a session's
+  unanswered calls and message rate.
 - A cast to a ref that is not watched is dropped silently, because
   fire-and-forget has nowhere to report.
 - Casts arriving while a process is restarting are retained in a bounded

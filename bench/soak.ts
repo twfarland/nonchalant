@@ -135,6 +135,7 @@ const startHosts = async (rooms: Gauge, carts: Gauge) => {
           return reg.lookup('room', roomArgs(args))
         },
         admit: (_name, msg) => admitPost(msg, from),
+        calls: { room: [] },
       }
     },
     maxWatchesPerConnection: 64,
@@ -157,6 +158,7 @@ const startHosts = async (rooms: Gauge, carts: Gauge) => {
           return reg.lookup('cart', { userId })
         },
         admit: (_name, msg) => admitCart(msg),
+        calls: { cart: ['checkout'] },
         principal: userId,
       }
     },

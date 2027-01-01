@@ -67,7 +67,7 @@ const counter: Proc<{ n: number }, CounterMsg, { start: number }> = async functi
 
 type Expectation =
   | { expect: 'yield'; ref: string; state: Json; full?: boolean }
-  | { expect: 'raise'; ref: string; id?: number }
+  | { expect: 'raise'; ref: string; id?: number; retry?: boolean }
   | { expect: HostMsg }
 
 type Step = { recv: Json } | { close: true } | { unordered: Expectation[] } | Expectation
@@ -92,7 +92,9 @@ const matches = (e: Expectation, m: HostMsg, states: Map<string, Json>): boolean
   if (e.expect === 'raise') {
     if (m.op !== 'raise' || m.ref !== e.ref) return false
     const id = isRecord(m.error) ? m.error['id'] : undefined
-    return id === e.id // an expectation without an id is a process-level raise: the error carries none
+    const retry = isRecord(m.error) && m.error['retry'] === true
+    // an expectation without an id is a process-level raise: the error carries none
+    return id === e.id && retry === (e.retry === true)
   }
   return same(m, e.expect)
 }
@@ -100,7 +102,8 @@ const matches = (e: Expectation, m: HostMsg, states: Map<string, Json>): boolean
 const runSession = async (vector: Vector): Promise<void> => {
   const link = memoryPair()
   const reg = registry({ counter: define(counter) })
-  const stop = expose(reg, link.host, vector.host)
+  // the counter's calls, declared as spec/README.md requires of a certifying host
+  const stop = expose({ ...reg, calls: { counter: ['get', 'reset', 'echo'] } }, link.host, vector.host)
   const received: HostMsg[] = []
   link.client.subscribe({
     message: (data) => {
@@ -153,8 +156,10 @@ describe('session vectors', () => {
     expect(files).toStrictEqual([
       'session-basic.json',
       'session-call-errors.json',
+      'session-cast-call.json',
       'session-crash.json',
       'session-done.json',
+      'session-limits.json',
       'session-reconnect-ended.json',
       'session-reconnect.json',
       'session-relookup.json',

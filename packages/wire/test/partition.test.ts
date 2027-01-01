@@ -34,6 +34,22 @@ describe('memoryPair partitions', () => {
     expect(atClient).toStrictEqual([])
   })
 
+  it('the open a subscribe queues does not fire after a drop, or twice after a drop healed at once', async () => {
+    const dropped = memoryPair()
+    let opens = 0
+    dropped.client.subscribe({ message: () => {}, open: () => opens++ })
+    dropped.disconnect()
+    await tick()
+    expect(opens).toBe(0)
+
+    const healed = memoryPair()
+    healed.client.subscribe({ message: () => {}, open: () => opens++ })
+    healed.disconnect()
+    healed.reconnect() // says open itself
+    await tick()
+    expect(opens).toBe(1)
+  })
+
   it('a done in flight across a drop healed at once does not end the facade that looked up again', async () => {
     const link = memoryPair()
     const reg = registry({ log: define(logProc(hostView())) })

@@ -55,8 +55,10 @@ export interface ServeOpts<S extends { [K in keyof S]: Definition<unknown, unkno
    * (default `max`) at once. A client is the principal its `scope` names, or
    * else its remote address, and its bucket outlives any one connection, so
    * reconnecting does not refill it. A lookup with no token left raises to
-   * that client. Default 100 per 10 s with a burst of 500, so a page with a
-   * few hundred remote refs loads in one go.
+   * that client with `retry: true`, and the reference client looks it up
+   * again after a backoff. Default 100 per 10 s with a burst of 1000 or
+   * `maxWatchesPerConnection`, whichever is larger, so a full watch cap (a
+   * page load, or a reconnect's re-lookups) fits one burst.
    */
   lookupRate?: RateLimit
   /**
@@ -71,6 +73,20 @@ export interface ServeOpts<S extends { [K in keyof S]: Definition<unknown, unkno
    * `Infinity` for no cap.
    */
   maxEntries?: number
+  /**
+   * Cap on one connection's calls delivered and not yet answered; a call past
+   * it raises `call limit reached` with its id before reaching any process.
+   * Bounds what one client can pile up behind a slow (or never-answering)
+   * call. Default 256; `Infinity` for no cap.
+   */
+  maxCallsPerConnection?: number
+  /**
+   * Token bucket for one connection's casts and calls together. With no
+   * token left a cast is dropped and a call raises `message rate exceeded`
+   * with its id, so one client cannot flood a process other clients share.
+   * Default 200 per second with a burst of 1000.
+   */
+  messageRate?: RateLimit
   /**
    * Ping each socket at this interval (ms) and terminate it after a missed
    * pong, so half-open connections release their watches. Default 30 s; 0 disables.

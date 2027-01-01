@@ -11,6 +11,8 @@ export interface Limits {
   totalRate: RateLimit
   maxBuffered: number
   maxEntries: number
+  maxCalls: number
+  messageRate: RateLimit
 }
 
 export interface LimitOpts {
@@ -20,6 +22,8 @@ export interface LimitOpts {
   totalLookupRate?: RateLimit
   maxBufferedBytes?: number
   maxEntries?: number
+  maxCallsPerConnection?: number
+  messageRate?: RateLimit
 }
 
 // NaN or a zero window would make every refill NaN, and NaN < 1 never refuses
@@ -37,11 +41,12 @@ export function resolveLimits(opts: LimitOpts | undefined): Limits {
   const heartbeatMs = opts?.heartbeatMs ?? 30_000
   if (!Number.isFinite(heartbeatMs) || heartbeatMs < 0)
     throw new Error('nonchalant/host: heartbeatMs must be a finite non-negative duration')
-  // above the default lookup burst, so a page load of a few hundred refs fits
   const maxWatches = opts?.maxWatchesPerConnection ?? 1_000
   if (!countOrInfinity(maxWatches))
     throw new Error('nonchalant/host: maxWatchesPerConnection must be a non-negative integer or Infinity')
-  const lookupRate = checkRate('lookupRate', opts?.lookupRate ?? { max: 100, perMs: 10_000, burst: 500 })
+  // at least a full watch cap, so a reconnect's re-lookups of every watched ref fit one burst
+  const burst = Number.isFinite(maxWatches) ? Math.max(1_000, maxWatches) : 1_000
+  const lookupRate = checkRate('lookupRate', opts?.lookupRate ?? { max: 100, perMs: 10_000, burst })
   const totalRate = checkRate('totalLookupRate', opts?.totalLookupRate ?? { max: 1_000, perMs: 1_000, burst: 10_000 })
   const maxBuffered = opts?.maxBufferedBytes ?? 8 << 20
   if (!(maxBuffered > 0))
@@ -49,7 +54,11 @@ export function resolveLimits(opts: LimitOpts | undefined): Limits {
   const maxEntries = opts?.maxEntries ?? 10_000
   if (!(maxEntries > 0) || (Number.isFinite(maxEntries) && !Number.isInteger(maxEntries)))
     throw new Error('nonchalant/host: maxEntries must be a positive integer or Infinity')
-  return { heartbeatMs, maxWatches, lookupRate, totalRate, maxBuffered, maxEntries }
+  const maxCalls = opts?.maxCallsPerConnection ?? 256
+  if (!countOrInfinity(maxCalls))
+    throw new Error('nonchalant/host: maxCallsPerConnection must be a non-negative integer or Infinity')
+  const messageRate = checkRate('messageRate', opts?.messageRate ?? { max: 200, perMs: 1_000, burst: 1_000 })
+  return { heartbeatMs, maxWatches, lookupRate, totalRate, maxBuffered, maxEntries, maxCalls, messageRate }
 }
 
 export interface BindOpts {

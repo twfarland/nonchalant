@@ -319,6 +319,23 @@ const handshake = (url: string, headers: Record<string, string> = {}): Promise<n
     ws.on('error', reject)
   })
 
+/** The status a raw HTTP request over TCP is answered with, read once the host closes or the head arrives. */
+const rawStatus = (port: number, request: string): Promise<number> =>
+  new Promise((resolve, reject) => {
+    const socket = tcpConnect(port, '127.0.0.1')
+    let text = ''
+    socket.on('data', (chunk) => {
+      text += String(chunk)
+      if (text.includes('\r\n')) {
+        resolve(Number(text.split(' ')[1]))
+        socket.destroy()
+      }
+    })
+    socket.on('error', reject)
+    socket.on('close', () => resolve(Number(text.split(' ')[1] ?? 0)))
+    socket.on('connect', () => socket.write(request))
+  })
+
 interface RawSocket {
   ws: WebSocket
   received: Record<string, unknown>[]
@@ -372,6 +389,8 @@ describe('node host hardening', () => {
     await expect(serve(defs, { totalLookupRate: { max: 10, perMs: 10, burst: -1 } })).rejects.toThrow('totalLookupRate')
     await expect(serve(defs, { maxEntries: 0 })).rejects.toThrow('maxEntries')
     await expect(serve(defs, { maxEntries: 2.5 })).rejects.toThrow('maxEntries')
+    await expect(serve(defs, { maxCallsPerConnection: -1 })).rejects.toThrow('maxCallsPerConnection')
+    await expect(serve(defs, { messageRate: { max: 1, perMs: 0 } })).rejects.toThrow('messageRate')
     await expect(serve(defs, { maxWatchesPerConnection: Number.NaN })).rejects.toThrow('maxWatchesPerConnection')
     await expect(serve(defs, { port: 65_536 })).rejects.toThrow('port')
     await expect(serve(defs, { host: '' })).rejects.toThrow('host')
@@ -430,6 +449,66 @@ describe('node host hardening', () => {
     await host.close()
   })
 
+  it('a request target that is not a URL is a 400 for an upgrade and the app\'s 404 for a request, and the host keeps serving', async () => {
+    const host = await serve<Shop>({ cart: define(cart) })
+    const upgrade =
+      'Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n'
+    expect(await rawStatus(host.port, `GET http://[ HTTP/1.1\r\nHost: localhost\r\n${upgrade}\r\n`)).toBe(400)
+    expect(await rawStatus(host.port, 'GET http://[ HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n')).toBe(404)
+    expect((await fetch(`http://127.0.0.1:${host.port}/schema`)).status).toBe(200)
+    expect(await handshake(host.url)).toBe(101)
+    await until(() => host.sessions() === 0)
+    await host.close()
+  })
+
+  it('caps a connection at 256 unanswered calls by default; the 257th raises with its id', async () => {
+    const waits: (() => void)[] = []
+    type HoldMsg = Call<{ type: 'hold' }, number> | Cast<{ type: 'release' }>
+    const hold: Proc<number, HoldMsg, void> = async function* (self) {
+      yield 0
+      for await (const msg of self) {
+        switch (msg.type) {
+          case 'hold':
+            waits.push(() => msg.reply(1))
+            break
+          case 'release':
+            for (const w of waits.splice(0)) w()
+            break
+        }
+      }
+    }
+    const host = await serve({ hold: define(hold) }, { messageRate: { max: 10_000, perMs: 1_000 } })
+    const c = await rawSocket(host.url)
+    c.send({ op: 'lookup', ref: 'r1', name: 'hold', v: 3 })
+    for (let id = 1; id <= 257; id++) c.send({ op: 'call', ref: 'r1', id, msg: { type: 'hold' } })
+    await until(() => c.received.length === 2)
+    // a reply is not ordered against the lookup's first yield
+    expect(c.received.filter((m) => m['op'] !== 'yield')).toStrictEqual([
+      { op: 'raise', ref: 'r1', error: { message: 'call limit reached', id: 257 } },
+    ])
+    c.send({ op: 'cast', ref: 'r1', msg: { type: 'release' } })
+    await until(() => c.received.length === 258)
+    expect(c.received.filter((m) => m['op'] === 'reply')).toHaveLength(256)
+    c.ws.close()
+    await until(() => host.sessions() === 0)
+    await host.close()
+  })
+
+  it('messageRate raises for a call past a connection\'s burst, and answers the ones within it', async () => {
+    const host = await serve({ receipts: define(receipts) }, { messageRate: { max: 1, perMs: 600_000, burst: 2 } })
+    const c = await rawSocket(host.url)
+    c.send({ op: 'lookup', ref: 'r1', name: 'receipts', v: 3 })
+    for (const id of [1, 2, 3]) c.send({ op: 'call', ref: 'r1', id, msg: { type: 'receipt', callId: `c${id}` } })
+    await until(() => c.received.length === 4)
+    expect(c.received.filter((m) => m['op'] === 'reply').map((m) => m['id']).sort()).toStrictEqual([1, 2])
+    expect(c.received.filter((m) => m['op'] === 'raise')).toStrictEqual([
+      { op: 'raise', ref: 'r1', error: { message: 'message rate exceeded', id: 3 } },
+    ])
+    c.ws.close()
+    await until(() => host.sessions() === 0)
+    await host.close()
+  })
+
   it('totalLookupRate bounds lookups across every connection together', async () => {
     const { counted, spawned } = spawnCounter()
     const host = await serve({ counted: define(counted) }, {
@@ -446,7 +525,7 @@ describe('node host hardening', () => {
     expect(all.filter((m) => m['op'] === 'yield')).toHaveLength(5)
     const raised = all.filter((m) => m['op'] === 'raise')
     expect(raised).toHaveLength(4)
-    for (const m of raised) expect(m['error']).toStrictEqual({ message: 'host lookup rate exceeded' })
+    for (const m of raised) expect(m['error']).toStrictEqual({ message: 'host lookup rate exceeded', retry: true })
     expect(spawned()).toBe(5)
 
     for (const c of clients) c.ws.close()
@@ -454,13 +533,13 @@ describe('node host hardening', () => {
     await host.close()
   })
 
-  it('the default per-connection burst admits a 500-ref page load; the 501st raises', async () => {
-    const host = await serve({ receipts: define(receipts) })
+  it('the default per-connection burst admits a full watch cap at once; the 1001st lookup raises as retryable', async () => {
+    const host = await serve({ receipts: define(receipts) }, { maxWatchesPerConnection: Infinity })
     const c = await rawSocket(host.url)
-    for (let i = 1; i <= 501; i++) c.send({ op: 'lookup', ref: `r${i}`, name: 'receipts', v: 3 })
-    await until(() => c.received.length === 501, 2_000)
+    for (let i = 1; i <= 1_001; i++) c.send({ op: 'lookup', ref: `r${i}`, name: 'receipts', v: 3 })
+    await until(() => c.received.length === 1_001, 4_000)
     const raised = c.received.filter((m) => m['op'] === 'raise')
-    expect(raised).toStrictEqual([{ op: 'raise', ref: 'r501', error: { message: 'lookup rate exceeded' } }])
+    expect(raised).toStrictEqual([{ op: 'raise', ref: 'r1001', error: { message: 'lookup rate exceeded', retry: true } }])
     c.ws.close()
     await until(() => host.sessions() === 0)
     await host.close()
@@ -478,7 +557,7 @@ describe('node host hardening', () => {
     const again = await rawSocket(host.url)
     again.send({ op: 'lookup', ref: 'r1', name: 'receipts', v: 3 })
     await until(() => again.received.length === 1)
-    expect(again.received).toStrictEqual([{ op: 'raise', ref: 'r1', error: { message: 'lookup rate exceeded' } }])
+    expect(again.received).toStrictEqual([{ op: 'raise', ref: 'r1', error: { message: 'lookup rate exceeded', retry: true } }])
     again.ws.close()
     await until(() => host.sessions() === 0)
     await host.close()

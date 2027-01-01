@@ -8,6 +8,8 @@
 //   client sends in its lookup args is ignored
 // - admit: every message is checked and rebuilt before the cart sees it, so a
 //   malformed one cannot crash a cart
+// - calls: checkout is the cart's one call, so it cannot arrive as a cast
+//   and nothing else can arrive as a call
 // - principal: durable callIds are namespaced per user
 //
 // The tokens below are demo fixtures. A real server resolves its own session:
@@ -73,6 +75,7 @@ const host = await serve({ cart: define(cart, { evict: 60_000 }) }, {
         return reg.lookup('cart', { userId: session.userId })
       },
       admit: (_name, msg) => admitCart(msg),
+      calls: { cart: ['checkout'] },
       principal: session.userId,
     }
   },

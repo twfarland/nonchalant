@@ -69,6 +69,8 @@ Every certifying host implements the counter from this description:
 - call `{ "type": "reset" }` → replies `{ "n": <before> }`, sets `n` to 0, and yields
 - call `{ "type": "echo", "value"?: Json }` → replies with `value`, or with no
   value when it is absent (no yield)
+- `get`, `reset`, and `echo` are declared as its calls, and `add`, `stop`,
+  and `crash` are therefore its casts (see "Cast and call" below)
 
 A host whose schema is keyed by name and args (as the reference registry is)
 resolves two lookups with equal args to one process, and a lookup after that
@@ -84,6 +86,8 @@ Step forms:
 { "expect": <HostMsg> }                       // exact message match (reply/done)
 { "expect": "raise", "ref": "...", "id": n }  // a raise rejecting call n (error.id === n)
 { "expect": "raise", "ref": "..." }           // a process-level raise (error has no id)
+{ "expect": "raise", "ref": "...", "retry": true }  // either, with error.retry === true;
+                                              // without "retry", error.retry must not be true
 { "unordered": [ <expect step>, ... ] }       // the next N messages match these, in any order
 { "close": true }                             // the transport closes; later steps arrive on a
                                               // new connection to the same host
@@ -113,10 +117,17 @@ These are part of the contract (docs/PROTOCOL.md states them in prose):
 - **Version.** Every `lookup` carries `"v": 3`. A lookup without it or with any
   other value is answered with a process-level raise and the ref is not
   watched (`session-version.json`).
+- **Retryable refusals.** A raise's error may carry `"retry": true`: the
+  refusal is one that may pass if asked again later. The reference host marks
+  a lookup refused by a rate limit this way (`session-limits.json`), and the
+  reference client then looks the ref up again after a backoff (base 1 s,
+  doubling to 8x, jittered) instead of waiting for a reconnect. Every other
+  refusal carries no `retry`.
 - **Call ids** are safe integers (|id| ≤ 2^53 − 1); a decoder drops a call or
   reply whose id is not one. An id must be unique among the in-flight calls on
   its ref; it may be reused once answered. The reference client counts up from
-  1 per connection, so its ids are unique per connection.
+  1 over the life of one `connect()`, across every reconnect, so it never
+  reuses an id.
 - **Absent values.** `cast.msg`, `call.msg`, `reply.value`, and `done.value`
   may be absent, meaning "no value" (JS `undefined`); `null` is a value
   (`session-values.json`).
@@ -124,9 +135,24 @@ These are part of the contract (docs/PROTOCOL.md states them in prose):
   string `type`. Anything else is refused before it reaches the process: a
   refused call raises with its id, a refused cast is dropped
   (`session-call-errors.json`). Hosts may refuse more (the reference host's
-  `admit`).
+  `admit`, which is told whether the message came as a cast or a call).
+- **Cast and call.** A host that knows which message types a process answers
+  as calls refuses a mismatch before delivery: a cast whose `type` is a call
+  is dropped, and a call whose `type` is not one raises with its id
+  (`session-cast-call.json`). Delivered, the first would hand the process a
+  call with no one to reply to, and the second a call no case ever answers.
+  The reference host knows this from `Exposable.calls`; for a name without a
+  declaration it delivers both as sent.
+- **Message limits** are host limits. The reference host can cap a
+  connection's casts and calls together with a token bucket (`messageRate`;
+  every cast and call spends a token, whether or not its ref is watched): past
+  it a cast is dropped and a call raises with its id (`session-limits.json`).
+  It can also cap a connection's calls delivered and not yet answered
+  (`maxCalls`): one past the cap raises with its id.
 - **Before lookup, after exit.** A cast to a ref that is not watched is dropped
-  silently; a call to one raises with its id.
+  silently; a call to one raises with its id; an exit for one does nothing.
+  The reference client sends exit when a `done` ends a ref it holds, in case
+  a re-lookup of that ref is already on its way.
 - **`done` is terminal** for the ref: no further messages arrive for it; a
   later lookup on the same ref starts a new watch (`session-done.json`). A
   process-level raise ends the watch the same way (`session-crash.json`).
@@ -143,7 +169,7 @@ These are part of the contract (docs/PROTOCOL.md states them in prose):
   or after the yield its handling caused (`session-reply-order.json`).
 - **Refused lookups** (unknown name, watch cap, rate cap, version) raise
   without an id and leave the ref unwatched (`session-relookup.json`,
-  `session-watch-cap.json`).
+  `session-watch-cap.json`, `session-limits.json`).
 - **Message size** is a host limit, not a protocol constant. The reference
   Node host accepts up to 1 MiB per client message by default and closes the
   connection with WebSocket code 1009 above it.
@@ -154,5 +180,6 @@ These are part of the contract (docs/PROTOCOL.md states them in prose):
 drops, crashes, and reconnects; `quint/README.md` says what it checks and how
 its committed traces replay against the reference implementation. Its host
 half is what `session-reconnect.json` and `session-reconnect-ended.json` pin;
-the rest (the client's cast queue, stale flags, and pending calls) is client
-behaviour a host cannot certify, so it stays in the model and its replay.
+the rest (the client's cast queue, stale flags, pending calls, and what it
+does on an open with no close before it) is client behaviour a host cannot
+certify, so it stays in the model and its replay.

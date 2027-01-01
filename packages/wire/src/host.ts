@@ -14,7 +14,7 @@
 
 import type { Json } from '@nonchalant/core'
 import { encode, decodeClient, PROTOCOL, type HostMsg } from './protocol.ts'
-import { errorJson, screen } from './screen.ts'
+import { errorJson, refusalJson, retryable, screen } from './screen.ts'
 import type { Transport } from './transport.ts'
 import { openWatch, type HostProcess, type Watch } from './watch.ts'
 
@@ -25,9 +25,19 @@ export interface Exposable {
    * is delivered: return it, or a replacement (say, with the sender stamped
    * from the session), to deliver; return undefined or throw to refuse it. A
    * refused call is rejected; a refused cast is dropped. Runs after the host's
-   * own check that a message is an object with a string `type`.
+   * own check that a message is an object with a string `type`, and after
+   * `calls`; `how.op` says whether it came as a cast or a call.
    */
-  admit?(name: string, msg: { type: string } & { [key: string]: Json }): Json | undefined
+  admit?(name: string, msg: { type: string } & { [key: string]: Json }, how: { op: 'cast' | 'call' }): Json | undefined
+  /**
+   * The message types each name answers as calls (its `Call<…>` members).
+   * For a name listed here, a cast of a call type is dropped and a call of
+   * any other type raises with its id, so a client cannot hand a body a call
+   * member with no one to reply to (a crash, for a body that replies), or pin
+   * a call no case will ever answer. A name not listed is unchecked: nothing
+   * at run time says which of its types are calls.
+   */
+  calls?: { readonly [name: string]: readonly string[] }
   /**
    * Who this session acts for. A string `callId` in a call's message is
    * rewritten into this principal's namespace before delivery, so a durable
@@ -49,21 +59,74 @@ export interface ExposeOpts {
    * evenly over each `perMs`, up to `burst` (default `max`) held at once, and
    * the bucket starts full. Each distinct lookup may spawn a process, so this
    * bounds how fast one session can grow the registry; a lookup with no token
-   * left raises. Omit for no cap.
+   * left raises with `retry: true`. Omit for no cap.
    */
-  lookupRate?: { max: number; perMs: number; burst?: number }
+  lookupRate?: Rate
+  /**
+   * Cap on this session's calls delivered and not yet answered. A call past
+   * it raises with its id before reaching the process, so one client cannot
+   * pile up unanswered calls without bound. Omit for no cap.
+   */
+  maxCalls?: number
+  /**
+   * Cap on this session's casts and calls together, as a token bucket like
+   * `lookupRate`. With no token left a cast is dropped and a call raises with
+   * its id, so one client cannot flood a process everyone shares. Omit for no cap.
+   */
+  messageRate?: Rate
+}
+
+/** `max` tokens refill evenly over each `perMs`, up to `burst` (default `max`) held at once. */
+export interface Rate {
+  max: number
+  perMs: number
+  burst?: number
+}
+
+// NaN or a zero window would make every refill NaN, and NaN < 1 never refuses
+const checkRate = (option: string, rate: Rate | undefined): void => {
+  if (rate !== undefined && !(Number.isInteger(rate.max) && rate.max >= 0 && rate.perMs > 0 && Number.isInteger(rate.burst ?? rate.max) && (rate.burst ?? rate.max) >= 0))
+    throw new Error(`nonchalant/wire: ${option} needs non-negative integer max and burst and a positive perMs`)
+}
+
+/** A token bucket on the wall clock, full at the start: each take spends one token if there is one. No rate, no limit. */
+const bucket = (rate: Rate | undefined): (() => boolean) => {
+  if (rate === undefined) return () => true
+  const burst = rate.burst ?? rate.max
+  let tokens = burst
+  let refilledAt = Date.now()
+  return () => {
+    const now = Date.now()
+    // a clock that steps back refills nothing
+    tokens = Math.min(burst, tokens + (Math.max(0, now - refilledAt) * rate.max) / rate.perMs)
+    refilledAt = now
+    if (tokens < 1) return false
+    tokens--
+    return true
+  }
+}
+
+/** A reply as the wire carries it, or, when its value is not JSON (a BigInt, a cycle), a raise rejecting the call. */
+const encodeReply = (ref: string, id: number, value: unknown): string => {
+  try {
+    return encode({ op: 'reply', ref, id, value: value as Json })
+  } catch (e) {
+    return encode({ op: 'raise', ref, error: errorJson(e, id) })
+  }
 }
 
 /** Serve a registry over a transport; returns a disposer that releases every watch. */
 export function expose(reg: Exposable, transport: Transport, opts?: ExposeOpts): () => void {
   const watches = new Map<string, Watch>()
   const out = (msg: HostMsg): void => transport.send(encode(msg))
-  const rate = opts?.lookupRate
-  // NaN or a zero window would make every refill NaN, and NaN < 1 never refuses
-  if (rate !== undefined && !(Number.isInteger(rate.max) && rate.max >= 0 && rate.perMs > 0 && Number.isInteger(rate.burst ?? rate.max) && (rate.burst ?? rate.max) >= 0))
-    throw new Error('nonchalant/wire: lookupRate needs non-negative integer max and burst and a positive perMs')
-  let tokens = rate?.burst ?? rate?.max ?? 0
-  let refilledAt = Date.now()
+  checkRate('lookupRate', opts?.lookupRate)
+  checkRate('messageRate', opts?.messageRate)
+  const maxCalls = opts?.maxCalls ?? Infinity
+  if (!(maxCalls === Infinity || (Number.isInteger(maxCalls) && maxCalls >= 0)))
+    throw new Error('nonchalant/wire: maxCalls needs a non-negative integer or Infinity')
+  const takeLookup = bucket(opts?.lookupRate)
+  const takeMessage = bucket(opts?.messageRate)
+  let callsInFlight = 0
 
   const stopWatch = (ref: string): void => {
     const w = watches.get(ref)
@@ -72,17 +135,10 @@ export function expose(reg: Exposable, transport: Transport, opts?: ExposeOpts):
     w.stop()
   }
 
-  const refuseLookup = (v: unknown): string | undefined => {
+  const refuseLookup = (v: unknown): string | Error | undefined => {
     if (v !== PROTOCOL) return `protocol mismatch: host speaks ${PROTOCOL}, lookup carried ${JSON.stringify(v ?? null)}`
     if (opts?.maxWatches !== undefined && watches.size >= opts.maxWatches) return 'watch limit reached'
-    if (rate !== undefined) {
-      const now = Date.now()
-      // a clock that steps back refills nothing
-      tokens = Math.min(rate.burst ?? rate.max, tokens + (Math.max(0, now - refilledAt) * rate.max) / rate.perMs)
-      refilledAt = now
-      if (tokens < 1) return 'lookup rate exceeded'
-      tokens--
-    }
+    if (!takeLookup()) return retryable('lookup rate exceeded')
     return undefined
   }
 
@@ -98,10 +154,10 @@ export function expose(reg: Exposable, transport: Transport, opts?: ExposeOpts):
     let proc: HostProcess
     try {
       const refused = refuseLookup(v)
-      if (refused !== undefined) throw new Error(refused)
+      if (refused !== undefined) throw typeof refused === 'string' ? new Error(refused) : refused
       proc = (args === undefined ? reg.lookup(name) : reg.lookup(name, args)) as HostProcess
     } catch (e) {
-      out({ op: 'raise', ref, error: errorJson(e) })
+      out({ op: 'raise', ref, error: refusalJson(e) })
       return
     }
     watches.set(ref, openWatch(ref, name, proc, out, finish(ref)))
@@ -120,24 +176,44 @@ export function expose(reg: Exposable, transport: Transport, opts?: ExposeOpts):
           startWatch(msg.ref, msg.name, msg.args, msg.v)
           return
         case 'cast': {
+          if (!takeMessage()) return // fire-and-forget: nowhere to report
           const w = watches.get(msg.ref)
           if (w === undefined || w.proc.cast === undefined) return // fire-and-forget: nowhere to report
-          const m = screen(msg.msg, w.name, reg)
+          const m = screen(msg.msg, w.name, 'cast', reg)
           if (!(m instanceof Error)) w.proc.cast(m)
           return
         }
         case 'call': {
           const { ref, id } = msg
           const w = watches.get(ref)
-          const m = w === undefined ? new Error('no such process') : screen(msg.msg, w.name, reg)
+          const m = !takeMessage()
+            ? new Error('message rate exceeded')
+            : w === undefined
+              ? new Error('no such process')
+              : callsInFlight >= maxCalls
+                ? new Error('call limit reached')
+                : screen(msg.msg, w.name, 'call', reg)
           if (m instanceof Error || w?.proc.call === undefined) {
             out({ op: 'raise', ref, error: errorJson(m instanceof Error ? m : new Error('not callable'), id) })
             return
           }
-          w.proc.call(m).then(
-            (value) => out({ op: 'reply', ref, id, value: value as Json }),
-            (e) => out({ op: 'raise', ref, error: errorJson(e, id) }),
-          )
+          let answer: Promise<unknown>
+          try {
+            answer = w.proc.call(m)
+          } catch (e) {
+            answer = Promise.reject(e) // a gateway's call that throws at once still answers this id
+          }
+          callsInFlight++
+          answer
+            .finally(() => {
+              callsInFlight--
+            })
+            .then(
+              (value) => transport.send(encodeReply(ref, id, value)),
+              (e) => out({ op: 'raise', ref, error: errorJson(e, id) }),
+            )
+            // a transport that throws on send, or an error whose String() throws: nothing is left to tell the client
+            .catch(() => {})
           return
         }
         case 'exit':

@@ -2,7 +2,7 @@
 // instance of wire.qnt at a fixed seed, then keeps a few traces that between
 // them cover every action and every way a session can turn (each host message
 // landing, queue overflow, a half-closed socket, a call rejected at once,
-// a reconnect onto changed host state). Deterministic: same seed, same files.
+// a reconnect onto changed host state, a reopen with a call pending). Deterministic: same seed, same files.
 //
 //   node --experimental-strip-types --no-warnings packages/wire/spec/quint/traces.ts
 
@@ -61,6 +61,7 @@ const features = (states: Raw[]): Set<string> => {
         const live = client['live'] === true && num(client['ref']) === ref
         seen.add(`client gets ${tag(head)}${live ? '' : ' (ignored)'}`)
         if (live && tag(head) === 'Reply' && (client['pending'] as { '#set': unknown[] })['#set'].length > 0) seen.add('a reply resolves a call')
+        if (live && tag(head) === 'Done' && client['connected'] === true) seen.add('done answered with exit')
         break
       }
       case 'DeliverToHost':
@@ -72,6 +73,10 @@ const features = (states: Raw[]): Set<string> => {
       case 'ClientCast':
         if (client['connected'] !== true && ((field(after, 'ghost')['queuedAll'] as unknown[]).length > Q)) seen.add('queue overflow')
         if (tag(net['link']) === 'Closing') seen.add('cast lost to a closing socket')
+        break
+      case 'Reopen':
+        if ((client['pending'] as { '#set': unknown[] })['#set'].length > 0) seen.add('reopen rejects a pending call')
+        if (client['live'] === true) seen.add('reopen looks up again')
         break
       case 'Reconnect': {
         const host = field(before, 'host')

@@ -21,6 +21,10 @@ export interface Entry {
   calls: Map<number, Call>
   queued: Json[]
   dead: boolean
+  /** retryable refusals in a row since the last yield; sets the next backoff */
+  refusals: number
+  /** the pending re-lookup after a retryable refusal, if any */
+  retry: ReturnType<typeof setTimeout> | undefined
 }
 
 /** Casts retained per ref while disconnected; past this the oldest is dropped. */
@@ -42,6 +46,10 @@ export const lookupMsg = (entry: Pick<Entry, 'ref' | 'name' | 'args'>): ClientMs
   entry.args === undefined
     ? { op: 'lookup', ref: entry.ref, name: entry.name, v: PROTOCOL }
     : { op: 'lookup', ref: entry.ref, name: entry.name, v: PROTOCOL, args: entry.args }
+
+/** A process-level raise the host marked retryable (a rate-limited lookup): asking again later may pass. */
+export const retryableRaise = (err: Json): boolean =>
+  typeof err === 'object' && err !== null && !Array.isArray(err) && err['retry'] === true
 
 /** The pending call a raise rejects, if its error carries an id; otherwise the raise is process-level. */
 export const raisedCallId = (err: Json): number | undefined =>

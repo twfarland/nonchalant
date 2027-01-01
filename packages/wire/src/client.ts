@@ -11,18 +11,21 @@
 // readers of unchanged paths sleep straight through the reconnect.
 //
 // cast/call on the facade are overridden to wire ops; pending calls reject on
-// raise, done, disconnect, and dispose, and a call made while disconnected
+// raise, done, disconnect, reopen, and dispose, and a call made while disconnected
 // rejects immediately — the transport would drop it and no replay exists.
 // Casts made while disconnected queue per ref (the newest `castQueue`) and are
-// sent right after the re-lookup, so they reach the fresh watch in order.
+// sent right after the re-lookup, so they reach the fresh watch in order. A
+// lookup the host refuses as retryable (a rate limit) is sent again after a
+// backoff, so refs past a burst catch up without waiting for a reconnect.
 // Isomorphic and DOM-free.
 
 import { spawn } from '@nonchalant/core'
 import type { Definition, Json, Process, Registry } from '@nonchalant/core'
-import { CAST_QUEUE, entryKey, enqueue, lookupMsg, raisedCallId, type Entry } from './entry.ts'
+import { CAST_QUEUE, entryKey, enqueue, lookupMsg, raisedCallId, retryableRaise, type Entry } from './entry.ts'
 import { encode, decodeHost, type ClientMsg, type HostMsg } from './protocol.ts'
 import { pumpProc, WireError } from './pump.ts'
 import type { Transport } from './transport.ts'
+import { redialDelay } from './transports.ts'
 
 export { WireError } from './pump.ts'
 
@@ -35,6 +38,12 @@ export interface Connection<S extends { [K in keyof S]: Definition<unknown, unkn
 export interface ConnectOpts {
   /** Casts kept per ref while disconnected, for the re-lookup to send; past this the oldest is dropped. Default 64; 0 keeps none. */
   castQueue?: number
+  /**
+   * Base delay in ms before looking a ref up again after the host refused the
+   * lookup as retryable (a rate limit): doubles per refusal in a row up to 8x,
+   * jittered to 50–100%. Default 1000.
+   */
+  lookupRetry?: number
 }
 
 export function connect<S extends { [K in keyof S]: Definition<unknown, unknown, unknown> }>(
@@ -43,6 +52,8 @@ export function connect<S extends { [K in keyof S]: Definition<unknown, unknown,
 ): Connection<S> {
   const cap = opts?.castQueue ?? CAST_QUEUE
   if (!(Number.isInteger(cap) && cap >= 0)) throw new Error('nonchalant/wire: castQueue needs a non-negative integer')
+  const retryBase = opts?.lookupRetry ?? 1_000
+  if (!(Number.isFinite(retryBase) && retryBase >= 0)) throw new Error('nonchalant/wire: lookupRetry needs a finite non-negative delay')
   const session =
     (globalThis.crypto as { randomUUID?: () => string } | undefined)?.randomUUID?.() ??
     Math.random().toString(36).slice(2)
@@ -54,6 +65,11 @@ export function connect<S extends { [K in keyof S]: Definition<unknown, unknown,
 
   const out = (msg: ClientMsg): void => transport.send(encode(msg))
 
+  const cancelRetry = (entry: Entry): void => {
+    if (entry.retry !== undefined) clearTimeout(entry.retry)
+    entry.retry = undefined
+  }
+
   const rejectCalls = (entry: Entry, err: unknown): void => {
     for (const call of entry.calls.values()) call.reject(err)
     entry.calls.clear()
@@ -64,12 +80,14 @@ export function connect<S extends { [K in keyof S]: Definition<unknown, unknown,
   const end = (entry: Entry, why: string): void => {
     entry.dead = true
     entry.queued = []
+    cancelRetry(entry)
     if (entries.get(entry.key) === entry) entries.delete(entry.key)
     byRef.delete(entry.ref)
     rejectCalls(entry, new WireError({ message: why }))
   }
 
   const sendLookup = (entry: Entry): void => {
+    cancelRetry(entry)
     out(lookupMsg(entry))
     for (const msg of entry.queued.splice(0)) out({ op: 'cast', ref: entry.ref, msg })
   }
@@ -95,14 +113,26 @@ export function connect<S extends { [K in keyof S]: Definition<unknown, unknown,
           return
         }
         rejectCalls(entry, new WireError(m.error)) // a crashed process rejects its pending calls
+        if (retryableRaise(m.error) && connected && entry.retry === undefined) {
+          const delay = redialDelay(retryBase, entry.refusals++, Math.random())
+          entry.retry = setTimeout(() => {
+            entry.retry = undefined
+            if (connected && !entry.dead) sendLookup(entry)
+          }, delay)
+        }
         entry.deliver(m)
         return
       }
       case 'done':
         end(entry, 'process ended')
+        // a re-lookup sent on a reopen may be in flight behind this done, and
+        // would leave the host watching a ref nobody holds; exit on an
+        // unwatched ref is a no-op
+        if (connected) out({ op: 'exit', ref: entry.ref })
         entry.deliver(m)
         return
       case 'yield':
+        entry.refusals = 0
         entry.deliver(m)
         return
     }
@@ -116,12 +146,20 @@ export function connect<S extends { [K in keyof S]: Definition<unknown, unknown,
       if (entry !== undefined) receive(entry, m)
     },
     open: () => {
+      // an open with no close before it (a bus host that restarted and
+      // announced) is a new connection: the calls sent on the old one will
+      // never be answered. The pumps keep their snapshots: in-flight patches
+      // still land on the base they were computed against, and the re-lookup's
+      // full snapshot replaces the value whatever it was.
+      if (connected)
+        for (const entry of byRef.values()) rejectCalls(entry, new WireError({ message: 'transport reopened' }))
       connected = true
       for (const entry of byRef.values()) if (!entry.dead) sendLookup(entry) // reconnect = re-lookup; full patch follows
     },
     close: () => {
       connected = false
       for (const entry of byRef.values()) {
+        cancelRetry(entry) // the reconnect looks up again
         rejectCalls(entry, new WireError({ message: 'transport disconnected' }))
         if (!entry.dead)
           entry.deliver({ op: 'raise', ref: entry.ref, error: { message: 'transport disconnected' } })
@@ -181,7 +219,7 @@ export function connect<S extends { [K in keyof S]: Definition<unknown, unknown,
     const facade = spawn(pumpProc, undefined, { restart: 'on-crash', maxRestarts: Number.POSITIVE_INFINITY, quiet: true })
     const withMailbox = facade as unknown as { cast(m: HostMsg): void }
     const deliver = withMailbox.cast.bind(facade)
-    const entry: Entry = { ref, key, name, args, facade: facade as Process<unknown, unknown>, deliver, calls: new Map(), queued: [], dead: false }
+    const entry: Entry = { ref, key, name, args, facade: facade as Process<unknown, unknown>, deliver, calls: new Map(), queued: [], dead: false, refusals: 0, retry: undefined }
     entries.set(key, entry)
     byRef.set(ref, entry)
     wire(entry)

@@ -87,7 +87,12 @@ export function memoryPair(opts?: MemoryPairOpts): MemoryLink {
     send: (data) => send(other, data),
     subscribe: (handlers) => {
       sides[self].handlers = handlers
-      if (connected) queueMicrotask(() => handlers.open?.())
+      // a drop before the microtask runs means no open; a heal says open itself
+      const openedIn = epoch
+      if (connected)
+        queueMicrotask(() => {
+          if (connected && epoch === openedIn && sides[self].handlers === handlers) handlers.open?.()
+        })
       return () => {
         if (sides[self].handlers === handlers) sides[self].handlers = null
       }

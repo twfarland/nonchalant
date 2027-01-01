@@ -8,7 +8,7 @@ import type { Exposable } from '@nonchalant/wire'
 import type { Server } from 'node:http'
 import { checkRate, resolveBind, resolveLimits } from '../src/options.ts'
 import { clientKey, isFull, keyedBuckets, refilled, take, type Bucket } from '../src/rate.ts'
-import { loopbackOrigin, originAllowed, refusal, screenUpgrade, wsUrl } from '../src/http.ts'
+import { loopbackOrigin, originAllowed, pathnameOf, refusal, screenUpgrade, wsUrl } from '../src/http.ts'
 import { sessionGate } from '../src/session.ts'
 
 // ---------- options ----------
@@ -18,11 +18,19 @@ describe('resolveLimits', () => {
     expect(resolveLimits(undefined)).toStrictEqual({
       heartbeatMs: 30_000,
       maxWatches: 1_000,
-      lookupRate: { max: 100, perMs: 10_000, burst: 500 },
+      lookupRate: { max: 100, perMs: 10_000, burst: 1_000 },
       totalRate: { max: 1_000, perMs: 1_000, burst: 10_000 },
       maxBuffered: 8 << 20,
       maxEntries: 10_000,
+      maxCalls: 256,
+      messageRate: { max: 200, perMs: 1_000, burst: 1_000 },
     })
+  })
+
+  it('raises the default lookup burst to a larger watch cap, so a reconnect\'s re-lookups fit one burst', () => {
+    expect(resolveLimits({ maxWatchesPerConnection: 5_000 }).lookupRate).toStrictEqual({ max: 100, perMs: 10_000, burst: 5_000 })
+    expect(resolveLimits({ maxWatchesPerConnection: 10 }).lookupRate.burst).toBe(1_000)
+    expect(resolveLimits({ maxWatchesPerConnection: Infinity }).lookupRate.burst).toBe(1_000)
   })
 
   it('passes sensible values through untouched', () => {
@@ -34,6 +42,11 @@ describe('resolveLimits', () => {
     expect(limits.maxBuffered).toBe(1)
     expect(limits.maxEntries).toBe(Infinity)
     expect(resolveLimits({ maxWatchesPerConnection: Infinity }).maxWatches).toBe(Infinity)
+    const messageRate = { max: 1, perMs: 1 }
+    const calls = resolveLimits({ maxCallsPerConnection: 0, messageRate })
+    expect(calls.maxCalls).toBe(0)
+    expect(calls.messageRate).toBe(messageRate)
+    expect(resolveLimits({ maxCallsPerConnection: Infinity }).maxCalls).toBe(Infinity)
   })
 
   const refusals: [name: string, opts: Parameters<typeof resolveLimits>[0], names: string][] = [
@@ -49,6 +62,11 @@ describe('resolveLimits', () => {
     ['NaN buffer', { maxBufferedBytes: Number.NaN }, 'maxBufferedBytes'],
     ['zero entries', { maxEntries: 0 }, 'maxEntries'],
     ['fractional entries', { maxEntries: 2.5 }, 'maxEntries'],
+    ['fractional call cap', { maxCallsPerConnection: 1.5 }, 'maxCallsPerConnection'],
+    ['negative call cap', { maxCallsPerConnection: -1 }, 'maxCallsPerConnection'],
+    ['NaN call cap', { maxCallsPerConnection: Number.NaN }, 'maxCallsPerConnection'],
+    ['zero message window', { messageRate: { max: 1, perMs: 0 } }, 'messageRate'],
+    ['negative message burst', { messageRate: { max: 1, perMs: 1, burst: -1 } }, 'messageRate'],
   ]
   for (const [name, opts, names] of refusals)
     it(`refuses a ${name}, naming ${names}`, () => {
@@ -285,6 +303,16 @@ describe('screenUpgrade', () => {
     expect(await screenUpgrade(request('/ws?t=1', 'https://a.example'), '/ws', ['https://a.example'], yes)).toBeUndefined()
   })
 
+  it('answers a target that is not a URL with 400, before asking anything else', async () => {
+    let asked = 0
+    const counting = async (): Promise<boolean> => {
+      asked++
+      return true
+    }
+    expect(await screenUpgrade(request('http://['), '/', counting, counting)).toBe(400)
+    expect(asked).toBe(0)
+  })
+
   it('answers the first failing check: path 404, then origin 403, then authorization 401', async () => {
     let asked = 0
     const counting = async (): Promise<boolean> => {
@@ -305,9 +333,18 @@ describe('screenUpgrade', () => {
   })
 })
 
+describe('pathnameOf', () => {
+  it('reads the path of an origin-form or absolute target, and is null for one that is not a URL', () => {
+    expect(pathnameOf(request('/ws?t=1'))).toBe('/ws')
+    expect(pathnameOf(request('http://example.com/a'))).toBe('/a')
+    expect(pathnameOf(request('http://['))).toBeNull()
+  })
+})
+
 describe('refusal', () => {
   it('is a complete, closing HTTP response with the standard reason phrase', () => {
     expect(refusal(401)).toBe('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Length: 0\r\n\r\n')
+    expect(refusal(400)).toContain('400 Bad Request\r\n')
     expect(refusal(403)).toContain('403 Forbidden\r\n')
     expect(refusal(404)).toContain('404 Not Found\r\n')
     expect(refusal(500)).toContain('500 Internal Server Error\r\n')
@@ -360,7 +397,13 @@ describe('sessionGate', () => {
       admit(this: { prefix: string }, name: string) { return this.prefix + name },
     }
     const s = sessionGate(gate, () => true, () => true)
-    expect(s.admit?.('cart', { type: 'x' })).toBe('ok:cart')
+    expect(s.admit?.('cart', { type: 'x' }, { op: 'cast' })).toBe('ok:cart')
     expect('admit' in sessionGate(gateOf().gate, () => true, () => true)).toBe(false)
+  })
+
+  it('carries the gate\'s call declarations over, and adds none when the gate has none', () => {
+    const calls = { cart: ['checkout'] }
+    expect(sessionGate(gateOf({ calls }).gate, () => true, () => true).calls).toBe(calls)
+    expect('calls' in sessionGate(gateOf().gate, () => true, () => true)).toBe(false)
   })
 })

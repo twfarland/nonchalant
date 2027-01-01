@@ -1,0 +1,21 @@
+{
+  "description": "a lookup past the lookup rate raises with retry: true and leaves the ref unwatched, a version mismatch raises without it; past the message rate a cast is dropped and a call raises with its id; exit spends nothing",
+  "host": { "lookupRate": { "max": 1, "perMs": 3600000 }, "messageRate": { "max": 3, "perMs": 3600000 } },
+  "steps": [
+    { "recv": { "op": "lookup", "ref": "r1", "name": "counter", "v": 3, "args": { "start": 0 } } },
+    { "expect": "yield", "ref": "r1", "state": { "n": 0 }, "full": true },
+    { "recv": { "op": "lookup", "ref": "r2", "name": "counter", "v": 3, "args": { "start": 1 } } },
+    { "expect": "raise", "ref": "r2", "retry": true },
+    { "recv": { "op": "lookup", "ref": "r3", "name": "counter", "v": 2, "args": { "start": 1 } } },
+    { "expect": "raise", "ref": "r3" },
+    { "recv": { "op": "cast", "ref": "r2", "msg": { "type": "add", "n": 1 } } },
+    { "recv": { "op": "call", "ref": "r1", "id": 1, "msg": { "type": "get" } } },
+    { "expect": { "op": "reply", "ref": "r1", "id": 1, "value": { "n": 0 } } },
+    { "recv": { "op": "cast", "ref": "r1", "msg": { "type": "add", "n": 1 } } },
+    { "expect": "yield", "ref": "r1", "state": { "n": 1 } },
+    { "recv": { "op": "cast", "ref": "r1", "msg": { "type": "add", "n": 1 } } },
+    { "recv": { "op": "call", "ref": "r1", "id": 2, "msg": { "type": "get" } } },
+    { "expect": "raise", "ref": "r1", "id": 2 },
+    { "recv": { "op": "exit", "ref": "r1" } }
+  ]
+}

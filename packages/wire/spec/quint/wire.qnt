@@ -27,12 +27,20 @@ module wire {
   const MAX_DROPS: int
   /** Host process ends, by crash or by returning. */
   const MAX_ENDS: int
+  /** Opens the client sees with no close before them (a bus host announcing). */
+  const MAX_REOPENS: int
   /**
    * The transport before the fix: a partition does not empty the channels,
    * it only drops what is delivered while it lasts, so a drop healed before
    * delivery delivers pre-partition messages into the new connection.
    */
   const LEAKY: bool
+  /**
+   * The client answers a done that ends its live entry with exit. Without it,
+   * a re-lookup sent on a reopen and still in flight behind the done leaves
+   * the host watching a ref the client has forgotten.
+   */
+  const EXIT_ON_DONE: bool
 
   // ---------- types ----------
 
@@ -79,7 +87,7 @@ module wire {
     ends: int,
   }
 
-  type Net = { link: Link, c2h: List[CMsg], h2c: List[HMsg], drops: int }
+  type Net = { link: Link, c2h: List[CMsg], h2c: List[HMsg], drops: int, reopens: int }
 
   /** What no component reads: the record the invariants are stated over. */
   type Ghost = {
@@ -222,7 +230,7 @@ module wire {
       queue: [], pending: Set(), calls: 0, casts: 0,
     },
     host' = { alive: false, log: [], gen: 0, watches: Map(), local: 0, ends: 0 },
-    net' = { link: Down, c2h: [], h2c: [], drops: 0 },
+    net' = { link: Down, c2h: [], h2c: [], drops: 0, reopens: 0 },
     ghost' = {
       received: [], queuedAll: [], resolved: Map(), rejected: Set(), answered: Set(),
       badPatch: false, doubleAnswer: false, doubleSettle: false,
@@ -331,11 +339,19 @@ module wire {
     },
   }
 
+  /** A done that ends the live entry is answered with exit while connected: a re-lookup may be in flight behind it. */
   action DeliverToClient = all {
     net.link != Down,
     net.h2c.length() > 0,
-    val res = clientRecv(client, ghost, net.h2c.head())
-    all { client' = res._1, ghost' = res._2, net' = { ...net, h2c: net.h2c.tail() }, host' = host },
+    val m = net.h2c.head()
+    val ends = EXIT_ON_DONE and client.live and client.connected and (match m { | Done(r) => r == client.ref | _ => false })
+    val res = clientRecv(client, ghost, m)
+    all {
+      client' = res._1,
+      ghost' = res._2,
+      net' = { ...net, h2c: net.h2c.tail(), c2h: if (ends) csend(net.link, net.c2h, Exit(client.ref)) else net.c2h },
+      host' = host,
+    },
   }
 
   /** The socket starts closing: neither end has seen close yet, and the client's sends are dropped. */
@@ -358,7 +374,7 @@ module wire {
       host' = { ...host, watches: Map() },
       net' =
         if (LEAKY) { ...net, link: Down, drops: net.drops + 1 }
-        else { link: Down, c2h: [], h2c: [], drops: net.drops + 1 },
+        else { ...net, link: Down, c2h: [], h2c: [], drops: net.drops + 1 },
     },
   }
 
@@ -367,6 +383,24 @@ module wire {
     net.link == Down,
     val co = clientOpen(client, ghost, Up, net.c2h)
     all { client' = co._1, ghost' = co._2, net' = { ...net, link: Up, c2h: co._3 }, host' = host },
+  }
+
+  /**
+   * The client sees open while it is connected (a bus host that restarted
+   * and announced): its pending calls reject, and the live entry looks up
+   * again on the same ref. Its pump keeps its snapshot; nothing is dropped.
+   */
+  action Reopen = all {
+    net.link == Up,
+    client.connected,
+    net.reopens < MAX_REOPENS,
+    val r = rejectAll(client, ghost)
+    all {
+      client' = r._1,
+      ghost' = r._2,
+      net' = { ...net, reopens: net.reopens + 1, c2h: if (client.live) csend(net.link, net.c2h, Lookup(client.ref)) else net.c2h },
+      host' = host,
+    },
   }
 
   /** LEAKY only: a message delivered while the link is down is lost. */
@@ -412,6 +446,7 @@ module wire {
     StartClosing,
     Disconnect,
     Reconnect,
+    Reopen,
     LoseToHost,
     LoseToClient,
     Idle,
@@ -477,6 +512,7 @@ module wire {
   val convergedAfterDrop = net.drops > 0 and quiet and client.live and watched and host.log.length() > 0
   val reconnectedOntoNewProcess = net.drops > 0 and host.gen > 1 and quiet and client.live and watched
   val crashedWhileWatched = quiet and client.live and not(watched) and client.value != Absent
+  val convergedAfterReopen = net.reopens > 0 and quiet and client.live and watched and ghost.rejected.size() > 0
 
   val safety = and {
     callSettlesOnce,
@@ -494,10 +530,15 @@ module wire {
 
 // The instance the simulator, Apalache, and the committed traces use.
 module small {
-  import wire(Q = 2, MAX_CASTS = 3, MAX_CALLS = 2, MAX_REFS = 2, MAX_LOCAL = 1, MAX_DROPS = 2, MAX_ENDS = 1, LEAKY = false).*
+  import wire(Q = 2, MAX_CASTS = 3, MAX_CALLS = 2, MAX_REFS = 2, MAX_LOCAL = 1, MAX_DROPS = 2, MAX_ENDS = 1, MAX_REOPENS = 1, LEAKY = false, EXIT_ON_DONE = true).*
 }
 
 // The pre-fix memoryPair: in-flight messages survive a partition healed before they land.
 module leaky {
-  import wire(Q = 2, MAX_CASTS = 3, MAX_CALLS = 2, MAX_REFS = 2, MAX_LOCAL = 1, MAX_DROPS = 2, MAX_ENDS = 1, LEAKY = true).*
+  import wire(Q = 2, MAX_CASTS = 3, MAX_CALLS = 2, MAX_REFS = 2, MAX_LOCAL = 1, MAX_DROPS = 2, MAX_ENDS = 1, MAX_REOPENS = 1, LEAKY = true, EXIT_ON_DONE = true).*
+}
+
+// The client before it exited on done: a reopen's re-lookup behind a done orphans a watch.
+module orphaning {
+  import wire(Q = 2, MAX_CASTS = 3, MAX_CALLS = 2, MAX_REFS = 2, MAX_LOCAL = 1, MAX_DROPS = 2, MAX_ENDS = 1, MAX_REOPENS = 1, LEAKY = false, EXIT_ON_DONE = false).*
 }

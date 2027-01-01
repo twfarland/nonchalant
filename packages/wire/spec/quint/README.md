@@ -31,16 +31,19 @@ Actions, each one atomic step of the code:
 | `ClientCall` | `facade.call`: pending and sent if connected, rejected at once if not |
 | `ClientDispose` | `facade[Symbol.dispose]`: `exit` if connected, pending calls reject |
 | `HostAdd` / `HostCrash` / `HostStop` | someone on the host casts to the process; it changes, throws, or returns |
-| `DeliverToHost` / `DeliverToClient` | the oldest message in one direction lands |
+| `DeliverToHost` / `DeliverToClient` | the oldest message in one direction lands; a `done` that ends the live entry is answered with `exit` while connected |
 | `StartClosing` | the socket starts closing: neither end has seen close, and the client's sends are dropped |
 | `Disconnect` | the link drops: both ends see close, everything in flight is lost |
 | `Reconnect` | the link heals or first opens: the client looks its entry up again, then sends its queued casts |
+| `Reopen` | the client sees open while already connected (a `broadcastChannelTransport` host announcing): pending calls reject, the live entry looks up again on the same ref, and its pump keeps its snapshot |
 | `Idle` | nothing in flight and no socket half closed |
 
 Parameters bound the run: `Q` (the cast queue; 64 in code, 2 here), and caps
-on casts, calls, lookups, host-local adds, drops, and process ends. `LEAKY`
-models `memoryPair` before its fix (see below). The `small` instance is the
-one everything runs; `leaky` is the same with `LEAKY = true`.
+on casts, calls, lookups, host-local adds, drops, reopens, and process ends.
+`LEAKY` models `memoryPair` before its fix, and `EXIT_ON_DONE = false` the
+client before it answered a done with exit (see below). The `small` instance
+is the one everything runs; `leaky` is the same with `LEAKY = true`, and
+`orphaning` with `EXIT_ON_DONE = false`.
 
 ## Invariants
 
@@ -62,7 +65,7 @@ stale) is kept to show why `staleWhileOut` is worded as it is: a facade looked
 up while disconnected has never had a value, and reads pending, not stale.
 
 The witnesses (`callResolved`, `queueOverflowed`, `convergedAfterDrop`,
-`reconnectedOntoNewProcess`, `crashedWhileWatched`) are states the runs must
+`reconnectedOntoNewProcess`, `crashedWhileWatched`, `convergedAfterReopen`) are states the runs must
 reach, so a green run is not a vacuous one.
 
 ## Running it
@@ -75,7 +78,7 @@ Windows, where Quint cannot launch it itself):
 pnpm quint run packages/wire/spec/quint/wire.qnt --main=small \
   --invariants callSettlesOnce castsInOrder queueBounded convergence staleWhileOut \
     unwatchedReadsStale patchesCompose oneAnswerPerCall noOrphanWatch oneWatch \
-  --witnesses callResolved queueOverflowed convergedAfterDrop reconnectedOntoNewProcess crashedWhileWatched \
+  --witnesses callResolved queueOverflowed convergedAfterDrop reconnectedOntoNewProcess crashedWhileWatched convergedAfterReopen \
   --max-samples=200000 --max-steps=40
 
 # bounded model checking (Apalache)
@@ -84,6 +87,9 @@ pnpm quint verify packages/wire/spec/quint/wire.qnt --main=small --invariant=saf
 # the pre-fix transport: finds a delta on the wrong snapshot, and an orphaned watch
 pnpm quint run packages/wire/spec/quint/wire.qnt --main=leaky --invariant=noOrphanWatch --max-samples=100000 --max-steps=40
 pnpm quint verify packages/wire/spec/quint/wire.qnt --main=leaky --invariant=noOrphanWatch --max-steps=7
+
+# the client before exit on done: a reopen's re-lookup behind a done orphans a watch
+pnpm quint run packages/wire/spec/quint/wire.qnt --main=orphaning --invariant=noOrphanWatch --max-samples=50000 --max-steps=40 --seed=1
 ```
 
 ## How the traces drive the code
@@ -92,7 +98,8 @@ pnpm quint verify packages/wire/spec/quint/wire.qnt --main=leaky --invariant=noO
 `traces.ts` from 2000 simulated runs at a fixed seed so that between them they
 cover every action, every kind of host message landing (on a live facade and
 on an ended one), queue overflow, a half-closed socket, a call rejected at
-once, and a reconnect onto changed host state. Regenerate them with:
+once, a reconnect onto changed host state, a reopen with a call pending, and
+a done answered with exit. Regenerate them with:
 
 ```sh
 node --experimental-strip-types --no-warnings packages/wire/spec/quint/traces.ts
@@ -103,7 +110,8 @@ node --experimental-strip-types --no-warnings packages/wire/spec/quint/traces.ts
 `castQueue` set to the model's `Q`. Manual mode holds every message until the
 replay delivers it, so the replay can pick which direction moves next, as the
 model's two channels do; `disconnect` and `reconnect` are memoryPair's own.
-`StartClosing` maps to a wrapper on the client's end that drops sends. After
+`StartClosing` maps to a wrapper on the client's end that drops sends, and
+`Reopen` to calling the client's `open` handler through that wrapper. After
 each step the real system settles with nothing in flight moving, and the test
 checks both channels message by message (yields by their effect, since patch
 bytes are the host's choice), the facade's value and stale flag, every call's
@@ -124,6 +132,17 @@ replay without Quint or Java.
   and drops a message sent on an earlier one (regression tests in
   `test/partition.test.ts`). Real WebSockets were never affected: a new
   connection is a new socket.
+- **An open with no close before it left pending calls hanging.** A
+  `broadcastChannelTransport` host that restarts announces, which the client
+  sees as an open while it thinks it is connected; it re-looked its refs up
+  but kept the calls sent to the old host pending forever. Fixed: such an open
+  rejects every pending call first (`wire.edges.test.ts`: `an open with no
+  close before it …`, `a bus host that restarts and announces …`). Modelling
+  the fix as `Reopen` then found a second bug (`orphaning`, `noOrphanWatch`):
+  a `done` already in flight when the re-lookup went out ends the facade, and
+  the re-lookup then leaves the host watching a ref the client has forgotten.
+  Fixed: the client answers a `done` with `exit` (`a done that overtakes a
+  reopen's re-lookup …`).
 - Ruled out: a call sent while a closing socket drops it is pending until the
   close event, which rejects it, so none hangs (`callSettlesOnce` with
   `StartClosing`). Casts queued while disconnected follow the re-lookup on the

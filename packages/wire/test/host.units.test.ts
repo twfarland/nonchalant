@@ -64,7 +64,7 @@ describe('screen', () => {
   for (const [name, msg] of shapeCases)
     it(`refuses ${name} before admit ever sees it`, () => {
       let admitted = 0
-      const r = screen(msg, 'cart', { admit: () => { admitted++; return null } })
+      const r = screen(msg, 'cart', 'cast', { admit: () => { admitted++; return null } })
       expect(r).toBeInstanceOf(Error)
       expect((r as Error).message).toBe(shape)
       expect(admitted).toBe(0)
@@ -72,7 +72,7 @@ describe('screen', () => {
 
   it('with no admit and no principal delivers the message itself', () => {
     const msg = { type: 'add', callId: 'c' }
-    expect(screen(msg, 'cart', {})).toBe(msg)
+    expect(screen(msg, 'cart', 'cast', {})).toBe(msg)
   })
 
   it('passes the name and message to admit, called on the gateway', () => {
@@ -84,12 +84,12 @@ describe('screen', () => {
         return msg
       },
     }
-    screen({ type: 'add' }, 'cart', gate)
+    screen({ type: 'add' }, 'cart', 'cast', gate)
     expect(seen).toStrictEqual(['gw', 'cart', 'add'])
   })
 
   it('delivers what admit returns, then namespaces its callId', () => {
-    const r = screen({ type: 'pay', callId: 'x' }, 'cart', {
+    const r = screen({ type: 'pay', callId: 'x' }, 'cart', 'call', {
       admit: (_name, msg) => ({ ...msg, sender: 'server' }),
       principal: 'bob',
     })
@@ -97,14 +97,39 @@ describe('screen', () => {
   })
 
   it('an admit that returns undefined or throws refuses the message', () => {
-    const refused = screen({ type: 'add' }, 'cart', { admit: () => undefined })
-    const threw = screen({ type: 'add' }, 'cart', { admit: () => { throw new Error('bad') } })
+    const refused = screen({ type: 'add' }, 'cart', 'cast', { admit: () => undefined })
+    const threw = screen({ type: 'add' }, 'cart', 'cast', { admit: () => { throw new Error('bad') } })
     expect((refused as Error).message).toBe('message refused')
     expect((threw as Error).message).toBe('message refused')
   })
 
   it('an admit may replace the message with any JSON, even null', () => {
-    expect(screen({ type: 'add' }, 'cart', { admit: () => null })).toBe(null)
+    expect(screen({ type: 'add' }, 'cart', 'cast', { admit: () => null })).toBe(null)
+  })
+
+  it('passes admit the op the message came as', () => {
+    const ops: string[] = []
+    const gate = { admit: (_name: string, msg: { type: string }, how: { op: string }) => (ops.push(how.op), msg) }
+    screen({ type: 'add' }, 'cart', 'cast', gate)
+    screen({ type: 'pay' }, 'cart', 'call', gate)
+    expect(ops).toStrictEqual(['cast', 'call'])
+  })
+
+  it('with calls declared for the name, refuses a cast of a call type and a call of any other, before admit', () => {
+    let admitted = 0
+    const gate = { calls: { cart: ['pay'] }, admit: (_name: string, msg: { type: string }) => (admitted++, msg) }
+    expect((screen({ type: 'pay' }, 'cart', 'cast', gate) as Error).message).toBe('message refused: a call member cannot be cast')
+    expect((screen({ type: 'add' }, 'cart', 'call', gate) as Error).message).toBe('message refused: not a call')
+    expect(admitted).toBe(0)
+    expect(screen({ type: 'add' }, 'cart', 'cast', gate)).toStrictEqual({ type: 'add' })
+    expect(screen({ type: 'pay' }, 'cart', 'call', gate)).toStrictEqual({ type: 'pay' })
+  })
+
+  it('checks nothing for a name the declaration leaves out, an inherited key among them', () => {
+    const gate = { calls: { cart: ['pay'] } }
+    expect(screen({ type: 'pay' }, 'other', 'cast', gate)).toStrictEqual({ type: 'pay' })
+    expect(screen({ type: 'toString' }, '__proto__', 'call', gate)).toStrictEqual({ type: 'toString' })
+    expect(screen({ type: 'pay' }, 'constructor', 'cast', gate)).toStrictEqual({ type: 'pay' })
   })
 })
 

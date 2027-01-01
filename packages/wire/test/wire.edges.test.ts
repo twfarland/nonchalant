@@ -8,8 +8,9 @@ import { define, onProcessError, registry } from '@nonchalant/core'
 import type { Call, Cast, Definition, Json, Proc } from '@nonchalant/core'
 import { connect, WireError } from '../src/client.ts'
 import { expose, type Exposable, type ExposeOpts } from '../src/host.ts'
-import { decodeClient, decodeHost, type HostMsg } from '../src/protocol.ts'
-import { memoryPair, type Transport } from '../src/transport.ts'
+import { decodeClient, decodeHost, encode, type ClientMsg, type HostMsg } from '../src/protocol.ts'
+import { memoryPair, type Transport, type TransportHandlers } from '../src/transport.ts'
+import { broadcastChannelTransport } from '../src/transports.ts'
 
 const tick = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0))
 const until = async (cond: () => boolean): Promise<void> => {
@@ -189,6 +190,139 @@ describe('message screening', () => {
   })
 })
 
+// ---------- cast and call are not interchangeable ----------
+
+type TallyMsg =
+  | Cast<{ type: 'bump' }>
+  | Call<{ type: 'read' }, number>
+
+/** Counts every message it is handed, whichever way it came. */
+const tally: Proc<{ seen: number }, TallyMsg, void> = async function* (self) {
+  let seen = 0
+  yield { seen }
+  for await (const msg of self) {
+    seen++
+    switch (msg.type) {
+      case 'bump':
+        break
+      case 'read':
+        msg.reply(seen)
+        break
+    }
+    yield { seen }
+  }
+}
+
+const tallyHostWith = (opts?: ExposeOpts, gate: (reg: Exposable) => Exposable = (reg) => reg) => {
+  const link = memoryPair()
+  const reg = registry({ tally: define(tally) })
+  const stop = expose(gate(reg), link.host, opts)
+  const client = rawClient(link.client)
+  const teardown = (): void => {
+    client.unsubscribe()
+    stop()
+    reg.evict('tally')
+  }
+  return { link, reg, client, teardown }
+}
+
+const tallyHost = (gate?: (reg: Exposable) => Exposable) => tallyHostWith(undefined, gate)
+
+describe('cast and call', () => {
+  it('declared calls refuse a call member sent as a cast and raise for a cast member sent as a call', async () => {
+    const { reg, link, client, teardown } = tallyHost((reg) => ({ ...reg, calls: { tally: ['read'] } }))
+    client.send({ op: 'lookup', ref: 'r1', name: 'tally', v: 3 })
+    await until(() => client.received.length === 1)
+    client.send({ op: 'cast', ref: 'r1', msg: { type: 'read' } })
+    client.send({ op: 'call', ref: 'r1', id: 1, msg: { type: 'bump' } })
+    client.send({ op: 'cast', ref: 'r1', msg: { type: 'bump' } })
+    client.send({ op: 'call', ref: 'r1', id: 2, msg: { type: 'read' } })
+    await link.settle()
+    await until(() => client.received.length === 5)
+    expect(client.received.slice(1).filter((m) => m.op !== 'yield')).toStrictEqual([
+      { op: 'raise', ref: 'r1', error: { message: 'message refused: not a call', id: 1 } },
+      { op: 'reply', ref: 'r1', id: 2, value: 2 },
+    ])
+    expect(reg.lookup('tally')()).toStrictEqual({ seen: 2 })
+    teardown()
+  })
+
+  it('declarations cover only the names they list, and an inherited key declares nothing', async () => {
+    const { link, client, teardown } = tallyHost((reg) => ({ ...reg, calls: { other: ['bump'] } }))
+    client.send({ op: 'lookup', ref: 'r1', name: 'tally', v: 3 })
+    await until(() => client.received.length === 1)
+    client.send({ op: 'call', ref: 'r1', id: 1, msg: { type: 'read' } })
+    await link.settle()
+    await until(() => client.received.some((m) => m.op === 'reply'))
+    expect(client.received.find((m) => m.op === 'reply')).toStrictEqual({ op: 'reply', ref: 'r1', id: 1, value: 1 })
+    teardown()
+  })
+
+  it('admit is told whether a message came as a cast or a call', async () => {
+    const ops: string[] = []
+    const { link, client, teardown } = tallyHost((reg) => ({
+      ...reg,
+      admit: (_name, msg, how) => {
+        ops.push(`${how.op} ${msg.type}`)
+        return how.op === 'call' && msg.type === 'bump' ? undefined : msg
+      },
+    }))
+    client.send({ op: 'lookup', ref: 'r1', name: 'tally', v: 3 })
+    await until(() => client.received.length === 1)
+    client.send({ op: 'cast', ref: 'r1', msg: { type: 'bump' } })
+    client.send({ op: 'call', ref: 'r1', id: 1, msg: { type: 'bump' } })
+    await link.settle()
+    await until(() => client.received.some((m) => m.op === 'raise'))
+    expect(ops).toStrictEqual(['cast bump', 'call bump'])
+    expect(client.received.find((m) => m.op === 'raise')).toStrictEqual({ op: 'raise', ref: 'r1', error: { message: 'message refused', id: 1 } })
+    teardown()
+  })
+})
+
+// ---------- replies the wire cannot carry ----------
+
+type OddMsg =
+  | Call<{ type: 'big' }, bigint>
+  | Call<{ type: 'loop' }, object>
+  | Call<{ type: 'fine' }, number>
+
+const odd: Proc<number, OddMsg, void> = async function* (self) {
+  yield 0
+  for await (const msg of self) {
+    switch (msg.type) {
+      case 'big':
+        msg.reply(10n)
+        break
+      case 'loop': {
+        const o: { self?: object } = {}
+        o.self = o
+        msg.reply(o)
+        break
+      }
+      case 'fine':
+        msg.reply(1)
+        break
+    }
+  }
+}
+
+describe('replies that are not JSON', () => {
+  it('reject that call with a raise for its id, and the session keeps serving', async () => {
+    const link = memoryPair()
+    const reg = registry({ odd: define(odd) })
+    const stop = expose(reg, link.host)
+    const r = connect<{ odd: Definition<number, OddMsg, void> }>(link.client).lookup('odd')
+    await until(() => r() !== undefined)
+    await expect(r.call({ type: 'big' })).rejects.toThrow(/BigInt/)
+    await expect(r.call({ type: 'loop' })).rejects.toThrow(/circular/)
+    await expect(r.call({ type: 'fine' })).resolves.toBe(1)
+    expect(r.stale).toBe(false)
+    ;(r as unknown as Disposable)[Symbol.dispose]()
+    stop()
+    reg.evict('odd')
+  })
+})
+
 // ---------- callIds are namespaced by principal ----------
 
 describe('principal namespacing', () => {
@@ -245,6 +379,207 @@ describe('principal namespacing', () => {
 
 // ---------- lookup rate ----------
 
+// ---------- what one connection may send ----------
+
+type LatchMsg =
+  | Call<{ type: 'wait' }, number>
+  | Cast<{ type: 'open' }>
+
+/** Holds every wait until an open, then answers each with how many were waiting. */
+const latch: Proc<number, LatchMsg, void> = async function* (self) {
+  let waiting: ((n: number) => void)[] = []
+  yield 0
+  for await (const msg of self) {
+    switch (msg.type) {
+      case 'wait':
+        waiting = [...waiting, msg.reply]
+        continue
+      case 'open':
+        for (const reply of waiting) reply(waiting.length)
+        waiting = []
+        continue
+    }
+  }
+}
+
+describe('message limits', () => {
+  it('refuses nonsense limits: a fractional or negative call cap, a rate that could never limit', () => {
+    const reg = registry({ latch: define(latch) })
+    const link = memoryPair()
+    for (const maxCalls of [-1, 1.5, Number.NaN]) expect(() => expose(reg, link.host, { maxCalls })).toThrow(/maxCalls/)
+    for (const messageRate of [{ max: 2, perMs: 0 }, { max: 1.5, perMs: 10 }, { max: 1, perMs: 10, burst: -1 }])
+      expect(() => expose(reg, link.host, { messageRate })).toThrow(/messageRate/)
+  })
+
+  it('a call past maxCalls in flight raises with its id; answered calls free their slots', async () => {
+    const link = memoryPair()
+    const reg = registry({ latch: define(latch) })
+    const stop = expose(reg, link.host, { maxCalls: 2 })
+    const client = rawClient(link.client)
+    client.send({ op: 'lookup', ref: 'r1', name: 'latch', v: 3 })
+    await until(() => client.received.length === 1)
+    for (const id of [1, 2, 3]) client.send({ op: 'call', ref: 'r1', id, msg: { type: 'wait' } })
+    await until(() => client.received.length === 2)
+    expect(client.received[1]).toStrictEqual({ op: 'raise', ref: 'r1', error: { message: 'call limit reached', id: 3 } })
+
+    client.send({ op: 'cast', ref: 'r1', msg: { type: 'open' } })
+    await until(() => client.received.length === 4)
+    expect(client.received.slice(2)).toStrictEqual([
+      { op: 'reply', ref: 'r1', id: 1, value: 2 },
+      { op: 'reply', ref: 'r1', id: 2, value: 2 },
+    ])
+    for (const id of [4, 5]) client.send({ op: 'call', ref: 'r1', id, msg: { type: 'wait' } })
+    await link.settle()
+    await tick()
+    expect(client.received).toHaveLength(4) // both fit again
+    client.send({ op: 'cast', ref: 'r1', msg: { type: 'open' } })
+    await until(() => client.received.length === 6)
+    client.unsubscribe()
+    stop()
+    reg.evict('latch')
+  })
+
+  it('messageRate drops a cast and raises for a call once its bucket is empty, and refills with time', async () => {
+    let now = 1_000
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => now)
+    try {
+      const { reg, link, client, teardown } = tallyHostWith({ messageRate: { max: 2, perMs: 1_000 } })
+      client.send({ op: 'lookup', ref: 'r1', name: 'tally', v: 3 })
+      await until(() => client.received.length === 1)
+      for (let i = 0; i < 3; i++) client.send({ op: 'cast', ref: 'r1', msg: { type: 'bump' } })
+      client.send({ op: 'call', ref: 'r1', id: 1, msg: { type: 'read' } })
+      await link.settle()
+      await until(() => client.received.some((m) => m.op === 'raise'))
+      expect(client.received.find((m) => m.op === 'raise')).toStrictEqual({
+        op: 'raise', ref: 'r1', error: { message: 'message rate exceeded', id: 1 },
+      })
+      await until(() => reg.lookup('tally')()?.seen === 2)
+      await tick()
+      expect(reg.lookup('tally')()).toStrictEqual({ seen: 2 })
+
+      now += 500
+      client.send({ op: 'call', ref: 'r1', id: 2, msg: { type: 'read' } })
+      await until(() => client.received.some((m) => m.op === 'reply'))
+      expect(client.received.find((m) => m.op === 'reply')).toStrictEqual({ op: 'reply', ref: 'r1', id: 2, value: 3 })
+      teardown()
+    } finally {
+      clock.mockRestore()
+    }
+  })
+})
+
+type NumberedMsg = Cast<{ type: 'noop' }>
+const numbered: Proc<{ n: number }, NumberedMsg, { n: number }> = async function* (self, { n }) {
+  yield { n }
+  for await (const _ of self) continue
+}
+type Numbered = { numbered: Definition<{ n: number }, NumberedMsg, { n: number }> }
+
+describe('retrying refused lookups', () => {
+  it('refs a rate limit refused catch up by backoff, on first load and after a reconnect', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
+    try {
+      const link = memoryPair()
+      const reg = registry({ numbered: define(numbered) })
+      const stop = expose(reg, link.host, { lookupRate: { max: 1, perMs: 1_000 } })
+      const lookups: string[] = []
+      const conn = connect<Numbered>({
+        send: (data) => {
+          if (decodeClient(data)?.op === 'lookup') lookups.push(decodeClient(data)!.ref)
+          link.client.send(data)
+        },
+        subscribe: (h) => link.client.subscribe(h),
+      }, { lookupRetry: 100 })
+      const refs = [1, 2, 3, 4].map((n) => conn.lookup('numbered', { n }))
+      const fresh = (): boolean => refs.every((r, i) => r()?.n === i + 1 && !r.stale)
+
+      await vi.advanceTimersByTimeAsync(0)
+      expect(refs.filter((r) => r() !== undefined)).toHaveLength(1) // the burst is one token
+      await vi.advanceTimersByTimeAsync(10_000)
+      expect(fresh()).toBe(true)
+
+      link.disconnect()
+      await vi.advanceTimersByTimeAsync(0)
+      expect(refs.every((r) => r.stale)).toBe(true)
+      link.reconnect()
+      await vi.advanceTimersByTimeAsync(0)
+      expect(refs.filter((r) => !r.stale)).toHaveLength(1)
+      await vi.advanceTimersByTimeAsync(10_000)
+      expect(fresh()).toBe(true)
+
+      const settled = lookups.length
+      await vi.advanceTimersByTimeAsync(60_000)
+      expect(lookups).toHaveLength(settled) // nothing retries once every ref is watched
+      conn.close()
+      stop()
+      reg.evict('numbered')
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('a refusal that is not retryable waits for a reconnect, as before', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
+    try {
+      const link = memoryPair()
+      const reg = registry({ numbered: define(numbered) })
+      const stop = expose(reg, link.host, { maxWatches: 1 })
+      const lookups: string[] = []
+      const conn = connect<Numbered>({
+        send: (data) => {
+          if (decodeClient(data)?.op === 'lookup') lookups.push(decodeClient(data)!.ref)
+          link.client.send(data)
+        },
+        subscribe: (h) => link.client.subscribe(h),
+      }, { lookupRetry: 100 })
+      conn.lookup('numbered', { n: 1 })
+      const second = conn.lookup('numbered', { n: 2 })
+      await vi.advanceTimersByTimeAsync(60_000)
+      expect(lookups).toHaveLength(2)
+      expect(second()).toBeUndefined()
+      conn.close()
+      stop()
+      reg.evict('numbered')
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('refuses a lookupRetry that is negative or not finite', () => {
+    const link = memoryPair()
+    for (const lookupRetry of [-1, Number.NaN, Infinity])
+      expect(() => connect(link.client, { lookupRetry })).toThrow(/lookupRetry/)
+  })
+
+  it('disposing a ref cancels its pending retry', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
+    try {
+      const link = memoryPair()
+      const reg = registry({ numbered: define(numbered) })
+      const stop = expose(reg, link.host, { lookupRate: { max: 1, perMs: 1_000 } })
+      const lookups: string[] = []
+      const conn = connect<Numbered>({
+        send: (data) => {
+          if (decodeClient(data)?.op === 'lookup') lookups.push(decodeClient(data)!.ref)
+          link.client.send(data)
+        },
+        subscribe: (h) => link.client.subscribe(h),
+      }, { lookupRetry: 100 })
+      conn.lookup('numbered', { n: 1 })
+      const second = conn.lookup('numbered', { n: 2 })
+      await vi.advanceTimersByTimeAsync(0)
+      ;(second as unknown as Disposable)[Symbol.dispose]()
+      await vi.advanceTimersByTimeAsync(60_000)
+      expect(lookups).toHaveLength(2)
+      conn.close()
+      stop()
+      reg.evict('numbered')
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+})
+
 describe('lookup rate', () => {
   it('refuses a rate that could never limit: zero window, NaN, or a negative burst', () => {
     const link = memoryPair()
@@ -269,7 +604,7 @@ describe('lookup rate', () => {
       await until(() => client.received.length === 3)
       expect(client.received.map((m) => `${m.op} ${m.ref}`).sort()).toStrictEqual(['raise r3', 'yield r1', 'yield r2'])
       expect(client.received.find((m) => m.op === 'raise')).toStrictEqual({
-        op: 'raise', ref: 'r3', error: { message: 'lookup rate exceeded' },
+        op: 'raise', ref: 'r3', error: { message: 'lookup rate exceeded', retry: true },
       })
 
       now += 1_000
@@ -348,6 +683,101 @@ describe('client lifecycle edges', () => {
     expect(conn.lookup('room')).toBe(again)
     teardown()
   })
+
+  it('an open with no close before it rejects pending calls and looks every ref up again', async () => {
+    const sent: ClientMsg[] = []
+    let handlers: TransportHandlers | undefined
+    const t: Transport = {
+      send: (data) => sent.push(decodeClient(data)!),
+      subscribe: (h) => {
+        handlers = h
+        return () => {}
+      },
+    }
+    const conn = connect<Rooms>(t)
+    const r = conn.lookup('room')
+    handlers!.open!()
+    const ref = sent[0]!.ref
+    handlers!.message(encode({ op: 'yield', ref, patch: [['set', '', { lines: [] }]] }))
+    await until(() => r() !== undefined)
+    const pending = r.call({ type: 'count' })
+    handlers!.open!()
+    await expect(pending).rejects.toThrow('transport reopened')
+    expect(sent.map((m) => m.op)).toStrictEqual(['lookup', 'call', 'lookup'])
+    expect(sent[2]!.ref).toBe(ref)
+    expect(r()).toStrictEqual({ lines: [] }) // the value is kept until the fresh snapshot replaces it
+    handlers!.message(encode({ op: 'yield', ref, patch: [['set', '', { lines: [{ from: 'a', text: 'b' }] }]] }))
+    await until(() => r()?.lines.length === 1)
+    expect(r.stale).toBe(false)
+    conn.close()
+  })
+
+  it('a done that overtakes a reopen\'s re-lookup is answered with exit, so the host is left watching nothing', async () => {
+    const link = memoryPair({ manual: true })
+    const reg = registry({ room: define(room) })
+    const stop = expose(reg, link.host)
+    let handlers: TransportHandlers | undefined
+    const conn = connect<Rooms>({
+      send: (data) => link.client.send(data),
+      subscribe: (h) => {
+        handlers = h
+        return link.client.subscribe(h)
+      },
+    })
+    await tick()
+    const r = conn.lookup('room')
+    link.deliver('host')
+    await tick()
+    link.deliver('client')
+    await until(() => r() !== undefined)
+
+    reg.lookup('room').cast({ type: 'close' })
+    await until(() => link.inFlight('client').length === 1) // the done
+    handlers!.open!() // the re-lookup goes out behind it
+    link.deliver('host')
+    await tick()
+    link.deliver('client') // the done ends the facade; the client answers with exit
+    await tick()
+    expect(link.inFlight('host').map((d) => decodeClient(d)?.op)).toStrictEqual(['exit'])
+    await link.settle() // the exit, and the fresh watch's snapshot, which lands on no entry
+    reg.lookup('room').cast({ type: 'post', from: 'host', text: 'anyone?' })
+    await tick()
+    expect(link.inFlight('client')).toStrictEqual([])
+    conn.close()
+    stop()
+    reg.evict('room')
+  })
+
+  it.skipIf(typeof globalThis.BroadcastChannel === 'undefined')(
+    'a bus host that restarts and announces rejects the calls its predecessor never answered',
+    async () => {
+      const name = `nc-test-${Math.random().toString(36).slice(2)}`
+      const first = broadcastChannelTransport(name)
+      const reg = registry({ tally: define(tally) })
+      const stopFirst = expose(reg, first)
+      const clientT = broadcastChannelTransport(name)
+      const conn = connect<{ tally: Definition<{ seen: number }, TallyMsg, void> }>(clientT)
+      const r = conn.lookup('tally')
+      await until(() => r() !== undefined)
+      // a cast member sent as a call: the old host delivers it and nothing ever replies
+      const unanswered = (r as unknown as { call(m: Json): Promise<unknown> }).call({ type: 'bump' })
+      await until(() => r()?.seen === 1)
+      stopFirst()
+      first.close()
+
+      const second = broadcastChannelTransport(name)
+      const stopSecond = expose(reg, second)
+      second.announce()
+      await expect(unanswered).rejects.toThrow('transport reopened')
+      r.cast({ type: 'bump' })
+      await until(() => r()?.seen === 2)
+      conn.close()
+      stopSecond()
+      second.close()
+      clientT.close()
+      reg.evict('tally')
+    },
+  )
 
   it('a call on a disposed facade rejects without touching the wire', async () => {
     const { link, conn, teardown } = setup()
